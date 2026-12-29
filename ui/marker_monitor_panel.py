@@ -9,16 +9,15 @@ from PySide6.QtWidgets import QGroupBox, QVBoxLayout, QLabel, QPushButton
 
 from core.language import tr
 from core.calibration.sequences.marker_monitor import MONITOR_WINDOW
+from ui.theme import color, set_role
 
 TEXT_KEY = "wizard.slides.slide_exposure."
 
 
 class MarkerMonitorPanel(QGroupBox):
     SIDES = ("right", "left")
-    IDLE_STYLE = "color: #9e9e9e; font-size: 14px; font-weight: bold;"
-    OK_STYLE = "color: #4caf50; font-size: 14px; font-weight: bold;"
-    WARN_STYLE = "color: #ff9800; font-size: 14px; font-weight: bold;"
-    BAD_STYLE = "color: #f44336; font-size: 14px; font-weight: bold;"
+    IDLE, OK, WARN, BAD = "idle", "success", "warning", "error"
+    LABEL_STYLE = "font-size: 14px; font-weight: bold;"
 
     restart_requested = Signal()
 
@@ -26,7 +25,7 @@ class MarkerMonitorPanel(QGroupBox):
         super().__init__(parent)
         # The wizard checks the right marker only (its test pose shows one arm); Camera > Brightness both.
         self.SIDES = tuple(sides)
-        self.setStyleSheet("QGroupBox::title { color: #00e5ff; font-weight: bold; font-size: 15px;}")
+        self.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.value')}; font-weight: bold; font-size: 15px;}}")
         self.last_info = None
         self.confirmed = {side: False for side in self.SIDES}
         self.min_window = 0
@@ -36,18 +35,22 @@ class MarkerMonitorPanel(QGroupBox):
         for side in self.SIDES:
             lbl = QLabel()
             lbl.setWordWrap(True)
+            lbl.setStyleSheet(self.LABEL_STYLE)
             self.labels[side] = lbl
             layout.addWidget(lbl)
         self.lbl_overall = QLabel()
         self.lbl_overall.setWordWrap(True)
+        self.lbl_overall.setStyleSheet(self.LABEL_STYLE)
         layout.addWidget(self.lbl_overall)
         self.lbl_note = QLabel()
-        self.lbl_note.setStyleSheet("color: #9e9e9e; font-size: 12px;")
+        self.lbl_note.setStyleSheet("font-size: 12px;")
+        set_role(self.lbl_note, status="idle")
         self.lbl_note.setWordWrap(True)
         layout.addWidget(self.lbl_note)
         # A calibration sequence, a robot move or a camera reconnect stops the monitor.
         self.btn_restart = QPushButton()
-        self.btn_restart.setStyleSheet("background-color: #546e7a; color: white; font-weight: bold; font-size: 13px; border-radius: 6px; padding: 4px 12px;")
+        self.btn_restart.setStyleSheet("font-weight: bold; font-size: 13px; border-radius: 6px; padding: 4px 12px;")
+        set_role(self.btn_restart, variant="neutral")
         self.btn_restart.clicked.connect(self.restart_requested)
         layout.addWidget(self.btn_restart, alignment=Qt.AlignRight)
         self.retranslate()
@@ -88,30 +91,30 @@ class MarkerMonitorPanel(QGroupBox):
             if state is None or not state.get("visible"):
                 if self.confirmed[side]:
                     lbl.setText(tr(TEXT_KEY + "monitor_confirmed", marker=name))
-                    lbl.setStyleSheet(self.OK_STYLE)
+                    set_role(lbl, status=self.OK)
                     continue
                 if state is None:
                     lbl.setText(tr(TEXT_KEY + "monitor_idle", marker=name))
-                    lbl.setStyleSheet(self.IDLE_STYLE)
+                    set_role(lbl, status=self.IDLE)
                     continue
             jitter = state.get("jitter")
             jitter_text = (tr(TEXT_KEY + "monitor_jitter", rms=f"{jitter['rms_mm']:.2f}", max=f"{jitter['max_mm']:.2f}")
                            if jitter else "-")
             if not state.get("visible"):
-                key, style = "monitor_hidden", self.BAD_STYLE
+                key, status = "monitor_hidden", self.BAD
             elif state.get("stable"):
-                key, style = "monitor_stable", self.OK_STYLE
+                key, status = "monitor_stable", self.OK
             else:
-                key, style = "monitor_unstable", self.WARN_STYLE
+                key, status = "monitor_unstable", self.WARN
             lbl.setText(tr(TEXT_KEY + key, marker=name, limit=limit,
                            rate=f"{state.get('rate', 0.0) * 100:.0f}", jitter=jitter_text))
-            lbl.setStyleSheet(style)
+            set_role(lbl, status=status)
         self.lbl_overall.setVisible(running or self.all_confirmed)
         if self.all_confirmed:
             self.lbl_overall.setText(tr(TEXT_KEY + "monitor_all_ok") if len(self.SIDES) > 1 else
                                      tr(TEXT_KEY + "monitor_side_ok", marker=tr(TEXT_KEY + f"monitor_{self.SIDES[0]}")))
-            self.lbl_overall.setStyleSheet(self.OK_STYLE)
+            set_role(self.lbl_overall, status=self.OK)
         elif running:
             self.lbl_overall.setText(tr(TEXT_KEY + "monitor_not_ok", limit=limit))
-            self.lbl_overall.setStyleSheet(self.WARN_STYLE)
+            set_role(self.lbl_overall, status=self.WARN)
         self.btn_restart.setVisible(not running)

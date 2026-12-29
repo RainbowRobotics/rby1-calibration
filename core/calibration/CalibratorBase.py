@@ -1,5 +1,5 @@
 from core.storage import ConfigStorage
-from core.storage import FileStorage, ArtifactStorage
+from core.storage import FileStorage, ArtifactStorage, check_setting_version
 from core.robot.robot_core import RobotOperations
 import sys
 import time
@@ -19,6 +19,10 @@ from scipy.spatial.transform import Rotation as R_scipy
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
 class BaseCalibrator(RobotOperations):
+    # A sweep arc with a longer stretch than this without a marker frame is warned about (user, 2026-12-01).
+    # Real runs of 11-26 and 12-01: 0.12-0.39 deg; the 09-21 J5 arc that lost 8 of 30 deg biased the circle centre.
+    SWEEP_GAP_WARN_DEG = 5.0
+
     # v1.3 (2026-10-14/15): wrist_pitch_v13 +-15/+-15 -> +-30/+-30 (J5 scatter 0.43 -> ~0.10 deg per pair);
     # wrist_roll_v13 +-20/+-15 -> +-30/+-25 once its axes came from the circle fits (0.12 -> 0.04 deg).
     JOINT_CONFIGS = {
@@ -167,16 +171,8 @@ class BaseCalibrator(RobotOperations):
             config_data = ConfigStorage.load(yaml_path)
             self.camera_config = config_data.get("camera", {})
             self.markers_config = config_data.get("marker", {}) or {}
-            
-            # Legacy compatibility: if marker keys are under camera section, copy to markers_config
-            legacy_keys = [
-                "Tf_to_marker_left", "Tf_to_marker_right",
-                "Tf_to_marker_left_v12", "Tf_to_marker_right_v12",
-                "Tf_to_marker_left_v13", "Tf_to_marker_right_v13"
-            ]
-            for k in legacy_keys:
-                if k not in self.markers_config and k in self.camera_config:
-                    self.markers_config[k] = self.camera_config[k]
+
+            check_setting_version(config_data, yaml_path)
 
             # Strict validation for marker configurations in setting.yaml
             required_keys = ["Tf_to_marker_left_v13", "Tf_to_marker_right_v13", "Tf_to_marker_left_v12", "Tf_to_marker_right_v12"]
@@ -201,15 +197,16 @@ class BaseCalibrator(RobotOperations):
             raise RuntimeError(f"[CRITICAL ERROR] Failed to load setting.yaml: {e}")
 
     def camera_exposure_record(self):
-        """Exposure the camera is set to right now, for the debug logs and the Step 2 result.
+        """Exposure the camera is set to right now, for the debug logs and the Step 3 result.
         None without a real camera (simulation, tests): no value is made up."""
         source = self.marker_st
         if source is None or getattr(source, "sim", False) or getattr(source, "camera", None) is None:
             return None
         auto, setpoint = source.get_camera_exposure()
+        last_frame = source.get_actual_exposure()
         return {"auto": bool(auto), "setpoint": float(setpoint),
                 "setpoint_unit_us": float(source.get_camera_exposure_unit_us()),
-                "last_frame_us": float(source.get_actual_exposure())}
+                "last_frame_us": None if last_frame is None else float(last_frame)}
 
     def save_debug_points(self, arm_side, axis_num, dataset, initial_joint_pos, ee_name, dyn_model, T_mount_to_cam, type_key, log_callback=None, note=None, file_tag=None):
         try:
@@ -299,6 +296,13 @@ class BaseCalibrator(RobotOperations):
         roll = data[3]
         T[:3, :3] = R_scipy.from_euler('ZYX', [yaw, pitch, roll], degrees=True).as_matrix()
         return T
+
+    @staticmethod
+    def largest_sweep_gap_deg(angles_deg, start_deg, end_deg):
+        """Longest stretch (deg) of the commanded arc start..end without a captured frame: a hole or a cut-short end."""
+        low, high = min(start_deg, end_deg), max(start_deg, end_deg)
+        edges = np.sort(np.concatenate([np.clip(np.asarray(angles_deg, dtype=float), low, high), [low, high]]))
+        return float(np.max(np.diff(edges)))
 
     @staticmethod
     def filter_sweep_dataset(dataset, arm_idx, sweep_joint, mismatch_threshold_deg=3.0, log_callback=None):
@@ -831,7 +835,7 @@ class BaseCalibrator(RobotOperations):
         J5 residual signal. Fitting each circle independently leaves that structure unused, so the
         axes came out 1-8 mm apart and up to 3 deg off orthogonal on the real robot (2026-09-15)
         even though the fit residual stayed at 0.08 mm -- and that slack leaks into the bracket
-        pose (and from there into Step 2's J0).
+        pose (and from there into Step 3's J0).
 
         points_by_axis / axes_init / centers_init / radii_init: sequence ordered (J4, J6, J5),
         points in mm in the camera frame. Returns a dict with refined 'axes', 'centers', 'radii',
@@ -1413,6 +1417,17 @@ class BaseCalibrator(RobotOperations):
                         q_head=q_head, label=label, log_callback=log_callback, **kwargs
                     )
             return None
+
+        gap = self.largest_sweep_gap_deg([np.degrees(q[arm_idx[sweep_joint]]) for q, _ in dataset],
+                                         np.degrees(q_start_val), np.degrees(q_end_val))
+        if gap > self.SWEEP_GAP_WARN_DEG:
+            # Worst per arm and joint over the run's repeats; sequences/run_warnings.py shows it in the run line.
+            gaps = self.partial_data.setdefault("sweep_gaps", {})
+            key = f"{arm_side} J{sweep_joint}"
+            gaps[key] = max(gaps.get(key, 0.0), round(gap, 1))
+            if log_callback:
+                log_callback(f"[WARN] {label}: {gap:.1f} deg of the {abs(np.degrees(q_end_val - q_start_val)):.0f} deg sweep arc "
+                             f"has no marker frame (over {self.SWEEP_GAP_WARN_DEG:.0f} deg); the circle fit may be biased.")
 
         logging.info(f"    -> Swept {len(dataset)} dense raw coordinate frames during {label} motion.")
         return dataset

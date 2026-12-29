@@ -1,6 +1,6 @@
 from core.robot.motion import build_incremental_motion_plan, execute_auto_motion_step, move_to_auto_ready_pose, verify_and_align_head_at_ready_pose
 from ..data import (MarkersTooCloseError, capture_one_sample, get_both_arm_config, get_head_config,
-                    load_min_marker_x_gap_m, load_step2_plan_options, load_step2_wrist_diversity, marker_x_gap_m)
+                    load_min_marker_x_gap_m, load_step3_plan_options, load_step3_wrist_diversity, marker_x_gap_m)
 
 # How often the gap is re-measured and sent to the UI while the operator widens the arms.
 SPACING_MONITOR_PERIOD_S = 0.2
@@ -18,22 +18,22 @@ def current_marker_x_gap(core, sampling_time=0):
 
 
 def ensure_marker_spacing(core, context):
-    """At the Step 2 init pose, after both markers are verified visible: make sure they are at
-    least step2.min_marker_x_gap_m apart along the camera x axis before any Step 2 motion.
+    """At the Step 3 init pose, after both markers are verified visible: make sure they are at
+    least step3.min_marker_x_gap_m apart along the camera x axis before any Step 3 motion.
 
     Arms whose markers start closer than that can collide while the plan moves them. When they
     are too close the operator is asked to widen them, with the gap monitored live, and confirms
-    once it is wide enough. That confirmation is final: Step 2 then runs as usual, with no
+    once it is wide enough. That confirmation is final: Step 3 then runs as usual, with no
     further spacing checks."""
     min_gap, from_config = load_min_marker_x_gap_m()
     if not from_config:
-        core.log_msg(f"[WARN] step2.min_marker_x_gap_m is missing from setting.yaml; "
+        core.log_msg(f"[WARN] step3.min_marker_x_gap_m is missing from setting.yaml; "
                      f"using the default {min_gap * 100:.1f} cm.")
     gap = current_marker_x_gap(core, sampling_time=0 if core.observer.sim else 1)
     if gap is None:
         raise RuntimeError(f"Both markers must be in view to check their spacing "
-                           f"(min {min_gap * 100:.1f} cm) before Step 2 motion.")
-    core.log_msg(f"[Step2] Marker spacing (camera x): {gap * 100:.1f} cm (minimum {min_gap * 100:.1f} cm)")
+                           f"(min {min_gap * 100:.1f} cm) before Step 3 motion.")
+    core.log_msg(f"[Step3] Marker spacing (camera x): {gap * 100:.1f} cm (minimum {min_gap * 100:.1f} cm)")
     context.checkpoint("marker_x_gap", {"gap_m": gap, "min_gap_m": min_gap})
     if gap >= min_gap:
         return gap
@@ -56,9 +56,9 @@ def ensure_marker_spacing(core, context):
     if not session.get("accepted"):
         raise RuntimeError("Marker spacing adjustment cancelled by user")
     confirmed = session.get("gap_m")
-    core.log_msg(f"[Step2] Marker spacing widened by the operator"
+    core.log_msg(f"[Step3] Marker spacing widened by the operator"
                  + (f" to {confirmed * 100:.1f} cm" if confirmed is not None else "")
-                 + "; continuing Step 2 without further spacing checks.")
+                 + "; continuing Step 3 without further spacing checks.")
     context.checkpoint("marker_x_gap", {"gap_m": confirmed, "min_gap_m": min_gap, "widened": True})
     return confirmed
 
@@ -82,28 +82,37 @@ def run_collection(core, context, prepare=False, plan=None, start_index=0, max_s
         context.check_cancelled()
         ensure_marker_spacing(core, context)
     context.check_cancelled()
-    plan_options = load_step2_plan_options()
+    plan_options = load_step3_plan_options()
     if plan is None:
         wrist_diversity = []
         if core.include_head_motion:
-            wrist_diversity, enabled = load_step2_wrist_diversity(core.get_robot_version())
+            wrist_diversity, enabled = load_step3_wrist_diversity(core.get_robot_version())
             if enabled:
-                core.log_msg(f"[INFO] Step 2 wrist-diversity poses: {len(wrist_diversity)} "
-                             f"(step2.wrist_diversity_poses on, v{core.get_robot_version()}).")
+                core.log_msg(f"[INFO] Step 3 wrist-diversity poses: {len(wrist_diversity)} "
+                             f"(step3.wrist_diversity_poses on, v{core.get_robot_version()}).")
         plan = build_incremental_motion_plan(
             core.robot, core.robot.get_dynamics(), core.auto_config, ["right", "left"],
             include_head_motion=core.include_head_motion, wrist_diversity=wrist_diversity,
             skip_half_steps=plan_options["skip_half_steps"],
         )
         if plan_options["skip_half_steps"]:
-            core.log_msg("[INFO] Step 2 half-size steps skipped (step2.skip_half_steps on).")
+            core.log_msg("[INFO] Step 3 half-size steps skipped (step3.skip_half_steps on).")
     sample_time = 0 if core.observer.sim else plan_options["sample_time_s"]
-    core.log_msg(f"[INFO] Step 2 capture averages {sample_time:g} s per pose (step2.sample_time_s).")
+    core.log_msg(f"[INFO] Step 3 capture averages {sample_time:g} s per pose (step3.sample_time_s).")
     # 2026-10-15: a simulator run ended with "No valid calibration samples collected" and nothing in
     # the log said whether the plan was empty or every capture failed.
-    core.log_msg(f"[INFO] Step 2 plan: {len(plan)} poses (starting at {start_index + 1}).")
+    core.log_msg(f"[INFO] Step 3 plan: {len(plan)} poses (starting at {start_index + 1}).")
+    # 2026-12-07: a sim run started Step 3 with the right hand past max_x; the planner dropped every
+    # base pose and Step 3 solved on the wrist poses alone with only the pose count in the log.
+    base_poses = sum(1 for motion in plan if isinstance(motion, dict) and not motion.get("optional")
+                     and motion.get("type") != "restore_baseline")
+    context.checkpoint("step3_plan", {"poses": len(plan), "base_poses": base_poses,
+                                      "max_x_m": core.auto_config.max_x})
+    if base_poses == 0:
+        core.log_msg(f"[WARN] Step 3 plan has no base poses, only {len(plan)} poses: the right hand started "
+                     f"past max_x = {core.auto_config.max_x} m. The result rests on far fewer views.")
     if len(plan) <= start_index:
-        raise RuntimeError(f"Step 2 pose plan is empty ({len(plan)} poses, start {start_index + 1}). The plan is "
+        raise RuntimeError(f"Step 3 pose plan is empty ({len(plan)} poses, start {start_index + 1}). The plan is "
                            f"built only while the right hand starts within max_x = {core.auto_config.max_x} m.")
     arm = get_both_arm_config(core.model, version=core.get_robot_version())
     head = get_head_config(core.model)["head_idx"] if core.include_head_motion else None
@@ -120,7 +129,7 @@ def run_collection(core, context, prepare=False, plan=None, start_index=0, max_s
                                          include_head_motion=core.include_head_motion)
         context.check_cancelled()
         if moved is None and optional:
-            core.log_msg(f"[INFO] Step 2 pose {index + 1} skipped (joint limit): {motion.get('desc', '')}")
+            core.log_msg(f"[INFO] Step 3 pose {index + 1} skipped (joint limit): {motion.get('desc', '')}")
             transforms = None
         else:
             q_arm, q_head, transforms = capture_one_sample(
@@ -137,7 +146,7 @@ def run_collection(core, context, prepare=False, plan=None, start_index=0, max_s
             failures = 0
         elif optional:
             if moved is not None:
-                core.log_msg(f"[INFO] Step 2 pose {index + 1} skipped (marker not in view): {motion.get('desc', '')}")
+                core.log_msg(f"[INFO] Step 3 pose {index + 1} skipped (marker not in view): {motion.get('desc', '')}")
         else:
             failures += 1
             missed += 1

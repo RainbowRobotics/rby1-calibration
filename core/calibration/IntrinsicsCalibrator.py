@@ -3,7 +3,6 @@ from core.storage import FileStorage, ArtifactStorage
 import cv2
 import numpy as np
 import os
-import glob
 import yaml
 
 class IntrinsicsCalibrator:
@@ -42,6 +41,7 @@ class IntrinsicsCalibrator:
         self.pattern = self.BoardPattern.NONE
         self.square_size = 0.0
         self.marker_size = 0.0
+        self.checker_size = (0.0, 0.0)
         self.aruco_dict = None
         self.charuco_board = None
         self.b_set_board = False
@@ -62,11 +62,23 @@ class IntrinsicsCalibrator:
         self.std_cy = 0.0
         self.test_rmse = None
 
+    # Above either the result is still usable but warned about (user, 2026-12-01). The 11-25 unit that was
+    # applied with only a log line had RMS 0.433 px and an fx standard error of 11.9 px.
+    RMS_WARN_PX = 0.3
+    FX_STD_WARN_PX = 3.0
+    # A measured checker further than this from the nominal size is taken as a typing mistake.
+    CHECKER_TOLERANCE = 0.10
+
+    def quality_low(self):
+        """std_fx stays 0.0 when OpenCV gave no standard errors, so only the RMS is judged then."""
+        return self.rms_error > self.RMS_WARN_PX or self.std_fx > self.FX_STD_WARN_PX
+
     def set_board(self, width, height, pattern, square_size, marker_size, aruco_dict_name):
         self.board_size = (width, height)
         self.pattern = pattern
         self.square_size = square_size
         self.marker_size = marker_size
+        self.checker_size = (square_size, square_size)
 
         if pattern == self.BoardPattern.CHARUCOBOARD:
             # Map string dictionary name to cv2.aruco constants
@@ -80,89 +92,51 @@ class IntrinsicsCalibrator:
         self.b_set_board = True
         return True
 
-    def set_calibration_flags(self, use_rational_model=False):
-        self.use_rational_model = use_rational_model
+    def checker_size_range(self):
+        """(min, max) accepted checker width/height, in set_board's square_size unit."""
+        return (self.square_size * (1 - self.CHECKER_TOLERANCE), self.square_size * (1 + self.CHECKER_TOLERANCE))
 
-    def set_intrinsic_guess(self, fx, fy, cx, cy):
-        self.camera_matrix_guess = np.array([
-            [fx,  0, cx],
-            [ 0, fy, cy],
-            [ 0,  0,  1]
-        ], dtype=np.float64)
+    def set_checker_size(self, width, height):
+        """Measured width and height of one printed checker. An earlier result used the old size, so it is dropped.
 
-    def _get_dynamic_win_size(self, corners, img_size):
-        if corners is None or len(corners) < 2:
-            ws = max(5, int(min(img_size) * 0.01))
-            return (ws, ws)
-        pts = corners.reshape(-1, 2)
-        diffs = np.linalg.norm(pts[1:] - pts[:-1], axis=1)
-        diffs = diffs[diffs > 1.0] # Ignore duplicate-like points
-        if len(diffs) == 0:
-            ws = max(5, int(min(img_size) * 0.01))
-            return (ws, ws)
-        avg_dist = np.mean(diffs)
-        # Typically window size is about 1/4 to 1/2 of the distance between corners
-        win_size = int(max(5, min(31, avg_dist / 4)))
-        return (win_size, win_size)
+        Only the width/height ratio reaches the camera matrix and distortion; a common scale only moves the board."""
+        low, high = self.checker_size_range()
+        # The margin absorbs the binary rounding of 32.4 and 39.6.
+        if not all(low - 1e-6 <= value <= high + 1e-6 for value in (width, height)):
+            raise ValueError(f"Checker size {width} x {height} mm is outside {low:.1f}-{high:.1f} mm")
+        self.checker_size = (float(width), float(height))
+        self.rms_error = 0.0
 
-    def run_calibration(self, image_dir, output_yaml):
-        if not self.b_set_board:
-            print("Board not set!")
-            return False
+    def _printed_points(self, board_points):
+        """Nominal board points moved to where the measured print has them."""
+        scale = np.array([self.checker_size[0], self.checker_size[1], self.square_size]) / self.square_size
+        return (board_points * scale).astype(np.float32)
 
-        image_paths = sorted(glob.glob(os.path.join(image_dir, "calib_*.png")))
-        if not image_paths:
-            print(f"No images found in {image_dir}")
-            return False
+    def board_extent(self):
+        """Whole board (width, height) in set_board's square_size unit."""
+        return self.board_size[0] * self.square_size, self.board_size[1] * self.square_size
 
-        all_obj_points = []
-        all_img_points = []
-        all_ids = []
-        img_size = None
+    def detect_board_outline(self, img):
+        """Image corners (4x2 px) of the whole ChArUco board, or None when it is not found.
 
-        for path in image_paths:
-            img = ArtifactStorage.read_image(path)
-            if img is None: continue
-
-            if img_size is None:
-                img_size = (img.shape[1], img.shape[0])
-
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-
-            if self.pattern == self.BoardPattern.CHESSBOARD:
-                ret, corners = cv2.findChessboardCorners(gray, self.board_size, None)
-                if ret:
-                    win_size = self._get_dynamic_win_size(corners, img_size)
-                    cv2.cornerSubPix(gray, corners, win_size, (-1, -1),
-                                    (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001))
-                    objp = np.zeros((self.board_size[0] * self.board_size[1], 3), np.float32)
-                    objp[:, :2] = np.mgrid[0:self.board_size[0], 0:self.board_size[1]].T.reshape(-1, 2)
-                    objp *= self.square_size
-                    all_obj_points.append(objp)
-                    all_img_points.append(corners)
-                    all_ids.append(np.arange(len(corners)))
-
-            elif self.pattern == self.BoardPattern.CHARUCOBOARD:
-                dp = cv2.aruco.DetectorParameters()
-                dp.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
-                detector = cv2.aruco.CharucoDetector(self.charuco_board)
-                detector.setDetectorParameters(dp)
-                charuco_corners, charuco_ids, _, _ = detector.detectBoard(gray)
-
-                if charuco_ids is not None and len(charuco_ids) > 4:
-                    win_size = self._get_dynamic_win_size(charuco_corners, img_size)
-                    cv2.cornerSubPix(gray, charuco_corners, win_size, (-1, -1),
-                                    (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001))
-                    all_img_points.append(charuco_corners)
-                    all_ids.append(charuco_ids)
-                    all_obj_points.append(self.charuco_board.getChessboardCorners()[charuco_ids.flatten()])
-
-        success = self._calibrate_and_validate(all_obj_points, all_img_points, img_size, all_ids)
-        if success:
-            print(f"Calibration successful! RMS error: {self.rms_error:.4f}")
-            if output_yaml is not None:
-                self._save_results(output_yaml, img_size[0], img_size[1])
-        return success
+        The outline comes from a board-plane homography of the detected corners, so a board that is tilted or
+        partly out of view still gives its full size. The detection matches the solve's (more than 4 corners)."""
+        if self.pattern != self.BoardPattern.CHARUCOBOARD or self.charuco_board is None or img is None:
+            return None
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        corners, ids, _, _ = cv2.aruco.CharucoDetector(self.charuco_board).detectBoard(gray)
+        if ids is None or len(ids) <= 4:
+            return None
+        board_pts = self.charuco_board.getChessboardCorners()[ids.flatten()][:, :2].astype(np.float64)
+        # Corners along one row give no homography.
+        if np.linalg.matrix_rank(board_pts - board_pts.mean(axis=0), tol=1e-6) < 2:
+            return None
+        H, _ = cv2.findHomography(board_pts, corners.reshape(-1, 2).astype(np.float64))
+        if H is None:
+            return None
+        width, height = self.board_extent()
+        outline = np.array([[[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]], dtype=np.float64)
+        return cv2.perspectiveTransform(outline, H)[0]
 
     def run_calibration_with_images(self, images, output_yaml):
         """
@@ -200,7 +174,7 @@ class IntrinsicsCalibrator:
                     objp = np.zeros((self.board_size[0] * self.board_size[1], 3), np.float32)
                     objp[:, :2] = np.mgrid[0:self.board_size[0], 0:self.board_size[1]].T.reshape(-1, 2)
                     objp *= self.square_size
-                    all_obj_points.append(objp)
+                    all_obj_points.append(self._printed_points(objp))
                     all_img_points.append(corners)
                     all_ids.append(np.arange(len(corners)))
 
@@ -216,7 +190,8 @@ class IntrinsicsCalibrator:
                                     (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001))
                     all_img_points.append(charuco_corners)
                     all_ids.append(charuco_ids)
-                    all_obj_points.append(self.charuco_board.getChessboardCorners()[charuco_ids.flatten()])
+                    all_obj_points.append(self._printed_points(
+                        self.charuco_board.getChessboardCorners()[charuco_ids.flatten()]))
 
         success = self._calibrate_and_validate(all_obj_points, all_img_points, img_size, all_ids)
         if success:

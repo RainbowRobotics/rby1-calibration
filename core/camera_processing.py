@@ -1,11 +1,23 @@
 """Camera backends. Marker processing remains in marker_detection.py."""
+import sys
 import threading
 import time
+from pathlib import Path
 import numpy as np
 import pyrealsense2 as rs
 
+UDEV_RULE_DIRS = ("/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d")
+
+
 class CameraUnavailableError(RuntimeError):
     pass
+
+
+def realsense_udev_rule_missing():
+    """True on a Linux PC without a RealSense udev rule. The apt package names its file differently, hence the glob."""
+    if not sys.platform.startswith("linux"):
+        return False
+    return not any(any(Path(folder).glob("*realsense*.rules")) for folder in UDEV_RULE_DIRS)
 
 
 class RealSenseCamera:
@@ -91,7 +103,9 @@ class RealSenseCamera:
         self.profile = None                                     # Camera profile
         self.baseline = 0.065                                   # Stereo camera baseline (m)
         self.dist_coeffs = None                                 # Distortion coefficients
-        self.actual_exposure = 6000.0                           # Actual measured exposure from frame metadata (μs)
+        # Measured exposure from frame metadata (us); None while no frame has reported one (Windows without the
+        # metadata driver patch never does). A fixed 6000 here used to be logged as "last frame 6000 us".
+        self.actual_exposure = None
 
         # Lock for thread synchronization
         self.lock = threading.RLock()
@@ -268,20 +282,11 @@ class RealSenseCamera:
                 return None
             return self.depth_image.copy()
 
-    def get_infrared_images(self):
-        with self.lock:
-            if not hasattr(self, 'left_ir_image') or not hasattr(self, 'right_ir_image'):
-                return None, None
-            return self.left_ir_image.copy(), self.right_ir_image.copy()
-
     def get_principal_point_and_focal_length(self):
         return [self.principal_point[0], self.principal_point[1], self.fx, self.fy]
 
     def get_depth_resolution(self):
         return self.depth_resolution
-
-    def get_baseline(self):
-        return self.baseline
 
     def _read_camera_temperature(self):
         with self.io_lock:
@@ -457,16 +462,12 @@ class RealSenseCamera:
                 return True, 6000.0
 
     def get_actual_exposure(self):
-        """Returns the actual measured exposure (in microseconds) from the latest frame metadata."""
+        """Returns the actual measured exposure (in microseconds) from the latest frame metadata, or None."""
         with self.lock:
-            return float(self.actual_exposure)
+            return None if self.actual_exposure is None else float(self.actual_exposure)
 
     def get_dist_coeffs(self):
         return self.dist_coeffs
-
-    def get_camera_temperature(self):
-        with self.lock:
-            return self.temperature
 
     def get_monitor_snapshot(self):
         """Return a detached, consistent snapshot; never perform camera I/O."""

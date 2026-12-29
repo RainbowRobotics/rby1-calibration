@@ -1,0 +1,583 @@
+/* Premium Dark QSS Stylesheet (Matched with RBY1 Web UI Dark Theme) */
+/* Colours are {{token}} placeholders filled from ui/theme.yaml by ui/theme.py; write no hex here. */
+
+QWidget {
+    background-color: {{surface.base}};
+    color: {{text.primary}};
+    font-family: 'Noto Sans KR', 'Noto Sans CJK KR', 'Noto Sans', 'Segoe UI', 'Ubuntu', 'DejaVu Sans', sans-serif;
+    font-size: 12px;
+}
+
+QGroupBox {
+    border: 1px solid {{surface.border}};
+    border-radius: 8px;
+    margin-top: 15px;
+    font-weight: bold;
+    font-size: 13px;
+    color: {{text.primary}};
+    background-color: {{surface.panel}};
+    padding: 12px;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 15px;
+    padding: 0 6px;
+    background-color: {{surface.base}};
+    color: {{text.strong}};
+}
+
+QPushButton {
+    background-color: {{variant.default.bg}};
+    color: {{text.strong}};
+    border: 1px solid {{surface.base}};
+    border-radius: 4px;
+    padding: 6px 12px;
+    font-weight: bold;
+}
+
+QPushButton:hover {
+    background-color: {{variant.default.hover}};
+    border: 1px solid {{surface.base}};
+}
+
+QPushButton:pressed {
+    background-color: {{variant.default.pressed}};
+    border: 1px solid {{surface.base}};
+}
+
+QPushButton:disabled {
+    background-color: {{surface.disabled}};
+    color: {{text.disabled}};
+    border: 1px solid {{surface.border}};
+}
+
+QComboBox {
+    background-color: {{surface.input}};
+    border: 1px solid {{surface.border}};
+    border-radius: 4px;
+    padding: 5px;
+    color: {{text.strong}};
+    min-width: 120px;
+}
+
+QComboBox::drop-down {
+    border: none;
+}
+
+QComboBox:hover {
+    border: 1px solid {{surface.border_focus}};
+}
+
+QLineEdit {
+    background-color: {{surface.input}};
+    border: 1px solid {{surface.border}};
+    border-radius: 4px;
+    padding: 5px;
+    color: {{text.strong}};
+}
+
+QLineEdit:focus {
+    border: 1px solid {{surface.border_focus}};
+    background-color: {{surface.raised}};
+}
+
+QTabWidget::pane {
+    border: 1px solid {{surface.divider}};
+    background: {{surface.base}};
+    border-radius: 6px;
+}
+
+QTabBar::tab {
+    background: {{surface.panel}};
+    border: 1px solid {{surface.divider}};
+    border-bottom: none;
+    padding: 8px 16px;
+    font-weight: bold;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    color: {{text.muted}};
+}
+
+QTabBar::tab:selected {
+    background: {{surface.raised}};
+    color: {{text.strong}};
+    border-bottom: 2px solid {{text.primary}};
+}
+
+QTabBar::tab:hover:!selected {
+    background: {{surface.raised}};
+    color: {{text.strong}};
+}
+
+/* Top-level tabs (Wizard / Camera / Advanced): larger and high-contrast so they stand out from
+   the sub-tabs below them (2026-09-30: the old top tabs were too small and too faint). */
+/* 2026-10-01: about 20 % lower than the first version (46 -> 37 px), and the side padding equals
+   the block height minus the text height (16 px), with no minimum width. */
+QTabWidget#mainTabs > QTabBar::tab {
+    font-size: 17px;
+    padding: 8px 16px;
+    color: {{text.secondary}};
+    background: {{surface.panel}};
+}
+
+QTabWidget#mainTabs > QTabBar::tab:selected {
+    background: {{variant.primary.bg}};
+    color: {{text.strong}};
+    border-bottom: 3px solid {{tone.section}};
+}
+
+QTabWidget#mainTabs > QTabBar::tab:hover:!selected {
+    background: {{surface.raised}};
+    color: {{text.strong}};
+}
+
+QCheckBox {
+    spacing: 8px;
+    font-weight: bold;
+    color: {{text.primary}};
+}
+
+QCheckBox:checked {
+    color: {{control.check.text}};
+    font-weight: bold;
+}
+
+QCheckBox::indicator {
+    width: 20px;
+    height: 20px;
+    border: 2px solid {{text.disabled}};
+    border-radius: 4px;
+    background-color: {{surface.input}};
+}
+
+QCheckBox::indicator:hover {
+    border: 2px solid {{control.check.border}};
+}
+
+QCheckBox::indicator:checked {
+    background-color: {{control.check.fill}};
+    border: 2px solid {{control.check.border}};
+}
+
+QCheckBox::indicator:checked:hover {
+    background-color: {{control.check.fill_hover}};
+    border: 2px solid {{control.check.text}};
+}
+
+QTextEdit {
+    background-color: {{surface.base}};
+    color: {{text.primary}};
+    border: 1px solid {{surface.border}};
+    border-radius: 6px;
+    font-family: 'Noto Sans Mono CJK KR', 'Noto Sans Mono', 'DejaVu Sans Mono', 'Consolas', 'Noto Sans KR', monospace;
+    font-size: 11px;
+}
+
+QProgressBar {
+    background-color: {{surface.raised}};
+    border: 1px solid {{surface.border_strong}};
+    border-radius: 4px;
+    text-align: center;
+    color: {{text.strong}};
+    font-weight: bold;
+}
+
+QProgressBar::chunk {
+    background-color: {{status.running}};
+    border-radius: 3px;
+}
+
+QScrollBar:vertical {
+    background: {{surface.base}};
+    width: 10px;
+    margin: 0px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:vertical {
+    background: {{surface.border_strong}};
+    min-height: 20px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: {{variant.neutral.bg}};
+}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+}
+
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: none;
+}
+
+QScrollBar:horizontal {
+    background: {{surface.base}};
+    height: 10px;
+    margin: 0px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:horizontal {
+    background: {{surface.border_strong}};
+    min-width: 20px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background: {{variant.neutral.bg}};
+}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+
+QMessageBox {
+    background-color: {{surface.input}};
+    min-width: 520px;
+}
+
+QMessageBox QLabel {
+    color: {{text.strong}};
+    font-size: 13px;
+    padding: 12px 8px;
+    min-height: 85px;
+}
+
+QMessageBox QPushButton {
+    min-width: 85px;
+    padding: 6px 16px;
+}
+
+/* ==========================================================================
+   PlotViewerDialog Custom Styles
+   ========================================================================== */
+QPushButton#plot_btn_prev {
+    background-color: {{variant.neutral.bg}};
+    color: {{text.strong}};
+    border: 1px solid {{variant.neutral.hover}};
+    border-radius: 4px;
+    font-size: 14px;
+    font-weight: bold;
+}
+QPushButton#plot_btn_prev:hover {
+    background-color: {{variant.neutral.hover}};
+    border-color: {{variant.neutral.hover}};
+}
+QPushButton#plot_btn_prev:pressed {
+    background-color: {{variant.neutral.pressed}};
+}
+QPushButton#plot_btn_prev:disabled {
+    background-color: {{surface.disabled}};
+    color: {{text.disabled}};
+    border-color: {{surface.border_strong}};
+}
+
+QPushButton#plot_btn_next {
+    background-color: {{variant.primary.bg}};
+    color: {{text.strong}};
+    border: 1px solid {{variant.primary.bg}};
+    border-radius: 4px;
+    font-size: 14px;
+    font-weight: bold;
+}
+QPushButton#plot_btn_next:hover {
+    background-color: {{variant.primary.hover}};
+    border-color: {{variant.primary.hover}};
+}
+QPushButton#plot_btn_next:pressed {
+    background-color: {{variant.primary.pressed}};
+}
+QPushButton#plot_btn_next:disabled {
+    background-color: {{surface.disabled}};
+    color: {{text.disabled}};
+    border-color: {{surface.border_strong}};
+}
+
+QLabel#plot_lbl_title {
+    background-color: {{surface.input}};
+    color: {{tone.value}};
+    border: 1px solid {{surface.border_strong}};
+    border-radius: 4px;
+    padding: 5px;
+}
+
+QLabel#plot_lbl_canvas {
+    background-color: {{surface.panel}};
+    color: {{text.muted}};
+    border: 2px solid {{surface.divider}};
+    border-radius: 8px;
+}
+
+QLabel#live_feed_display {
+    background-color: {{surface.video}};
+    color: {{text.muted}};
+    border: 1px solid {{surface.divider}};
+    border-radius: 4px;
+}
+
+/* ==========================================================================
+   Common Action Buttons & Dialog Semantic Styles
+   ========================================================================== */
+QPushButton#btn_success_lg {
+    background-color: {{variant.run.bg}};
+    color: {{text.strong}};
+    font-size: 16px;
+    font-weight: bold;
+    border-radius: 6px;
+}
+QPushButton#btn_success_lg:hover {
+    background-color: {{variant.run.hover}};
+}
+QPushButton#btn_success_lg:pressed {
+    background-color: {{variant.run.pressed}};
+}
+
+QPushButton#btn_danger_lg {
+    background-color: {{variant.danger.bg}};
+    color: {{text.strong}};
+    font-size: 16px;
+    font-weight: bold;
+    border-radius: 6px;
+}
+QPushButton#btn_danger_lg:hover {
+    background-color: {{variant.danger.hover}};
+}
+QPushButton#btn_danger_lg:pressed {
+    background-color: {{variant.danger.pressed}};
+}
+
+QLabel#dialog_title_warn {
+    font-size: 22px;
+    font-weight: bold;
+    color: {{tone.headline}};
+}
+
+QGroupBox#dialog_blue_box::title {
+    color: {{tone.section}};
+    font-weight: bold;
+    font-size: 15px;
+}
+
+QGroupBox#dialog_green_box::title {
+    color: {{tone.section}};
+    font-weight: bold;
+    font-size: 15px;
+}
+
+QLabel#dialog_step_cap {
+    font-size: 13px;
+    font-weight: bold;
+    color: {{tone.headline}};
+}
+
+QLabel#dialog_desc {
+    font-size: 14px;
+    color: {{text.strong}};
+}
+
+/* ==========================================================================
+   ApplyHomeOffsetDialog & Dialog Input Styles
+   ========================================================================== */
+QPushButton#btn_state_toggle {
+    font-size: 16px;
+    font-weight: bold;
+    color: {{text.secondary}};
+    background-color: {{surface.raised}};
+    border: 2px solid {{surface.border_strong}};
+    border-radius: 8px;
+}
+QPushButton#btn_state_toggle:hover {
+    background-color: {{surface.border}};
+    border-color: {{surface.border_strong}};
+}
+QPushButton#btn_state_toggle:checked {
+    color: {{text.strong}};
+    background-color: {{variant.primary.bg}};
+    border: 3px solid {{tone.section}};
+}
+QPushButton#btn_state_toggle:disabled {
+    background-color: {{surface.disabled}};
+    color: {{text.disabled}};
+    border: 2px solid {{surface.border}};
+}
+
+QPushButton#btn_apply_offset {
+    background-color: {{variant.apply.bg}};
+    color: {{text.strong}};
+    font-weight: bold;
+    font-size: 16px;
+    padding: 10px;
+    border-radius: 6px;
+    border: 1px solid {{variant.apply.pressed}};
+}
+QPushButton#btn_apply_offset:hover {
+    background-color: {{variant.apply.hover}};
+}
+QPushButton#btn_apply_offset:pressed {
+    background-color: {{variant.apply.pressed}};
+}
+QPushButton#btn_apply_offset:disabled {
+    background-color: {{surface.disabled}};
+    color: {{text.disabled}};
+    border: 1px solid {{surface.border}};
+}
+
+QLineEdit#dialog_input_field {
+    background-color: {{surface.raised}};
+    color: {{text.strong}};
+    border: 1px solid {{surface.border_strong}};
+    border-radius: 4px;
+    padding: 3px 6px;
+}
+QLineEdit#dialog_input_field:focus {
+    border: 1px solid {{variant.primary.bg}};
+    background-color: {{surface.raised}};
+}
+
+/* --- QTableWidget & HeaderView Global Dark Styling --- */
+QTableWidget {
+    background-color: {{surface.input}};
+    color: {{text.strong}};
+    gridline-color: {{surface.divider}};
+    font-weight: bold;
+    border: 1px solid {{surface.divider}};
+    border-radius: 4px;
+    selection-background-color: {{surface.header}};
+    selection-color: {{tone.value}};
+}
+
+QTableWidget::item:selected {
+    background-color: {{surface.header}};
+    color: {{tone.value}};
+}
+
+QHeaderView::section {
+    background-color: {{surface.header}};
+    color: {{text.secondary}};
+    font-weight: bold;
+    padding: 3px;
+    border: 1px solid {{surface.divider}};
+}
+
+/* --- QSpinBox Global Dark Styling with Functional Step Buttons --- */
+QSpinBox, QDoubleSpinBox {
+    background-color: {{surface.input}};
+    color: {{tone.value}};
+    font-weight: bold;
+    border: 1px solid {{surface.border_strong}};
+    border-radius: 4px;
+    padding: 2px 4px;
+}
+
+QSpinBox:focus, QDoubleSpinBox:focus {
+    border: 1px solid {{tone.value}};
+}
+
+QSpinBox:disabled, QDoubleSpinBox:disabled {
+    background-color: {{surface.disabled}};
+    color: {{text.disabled}};
+    border: 1px solid {{surface.border}};
+}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button {
+    subcontrol-origin: border;
+    subcontrol-position: top right;
+    width: 16px;
+    border-left: 1px solid {{surface.border}};
+    border-bottom: 1px solid {{surface.border}};
+    background-color: {{surface.raised}};
+    border-top-right-radius: 3px;
+}
+
+/* Hover uses surface.border, not surface.raised: raised is already the button's own background. */
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover {
+    background-color: {{surface.border}};
+}
+
+QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed {
+    background-color: {{variant.primary.pressed}};
+}
+
+QSpinBox::up-button:disabled, QDoubleSpinBox::up-button:disabled {
+    background-color: {{surface.panel}};
+}
+
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    subcontrol-origin: border;
+    subcontrol-position: bottom right;
+    width: 16px;
+    border-left: 1px solid {{surface.border}};
+    background-color: {{surface.raised}};
+    border-bottom-right-radius: 3px;
+}
+
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background-color: {{surface.border}};
+}
+
+QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {
+    background-color: {{variant.primary.pressed}};
+}
+
+QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled {
+    background-color: {{surface.panel}};
+}
+
+/* ==========================================================================
+   Role properties (.claude/rules/ui.md): widget.setProperty("variant" | "status" | "tone", name)
+   ========================================================================== */
+QPushButton[variant="move"] { background-color: {{variant.move.bg}}; }
+QPushButton[variant="move"]:hover { background-color: {{variant.move.hover}}; }
+QPushButton[variant="move"]:pressed { background-color: {{variant.move.pressed}}; }
+QPushButton[variant="primary"] { background-color: {{variant.primary.bg}}; }
+QPushButton[variant="primary"]:hover { background-color: {{variant.primary.hover}}; }
+QPushButton[variant="primary"]:pressed { background-color: {{variant.primary.pressed}}; }
+QPushButton[variant="run"] { background-color: {{variant.run.bg}}; }
+QPushButton[variant="run"]:hover { background-color: {{variant.run.hover}}; }
+QPushButton[variant="run"]:pressed { background-color: {{variant.run.pressed}}; }
+QPushButton[variant="apply"] { background-color: {{variant.apply.bg}}; }
+QPushButton[variant="apply"]:hover { background-color: {{variant.apply.hover}}; }
+QPushButton[variant="apply"]:pressed { background-color: {{variant.apply.pressed}}; }
+QPushButton[variant="save"] { background-color: {{variant.save.bg}}; color: {{text.on_save}}; }
+QPushButton[variant="save"]:hover { background-color: {{variant.save.hover}}; }
+QPushButton[variant="save"]:pressed { background-color: {{variant.save.pressed}}; }
+QPushButton[variant="neutral"] { background-color: {{variant.neutral.bg}}; }
+QPushButton[variant="neutral"]:hover { background-color: {{variant.neutral.hover}}; }
+QPushButton[variant="neutral"]:pressed { background-color: {{variant.neutral.pressed}}; }
+QPushButton[variant="danger"] { background-color: {{variant.danger.bg}}; }
+QPushButton[variant="danger"]:hover { background-color: {{variant.danger.hover}}; }
+QPushButton[variant="danger"]:pressed { background-color: {{variant.danger.pressed}}; }
+/* Last, so a disabled button looks disabled whatever its role. */
+QPushButton[variant="move"]:disabled, QPushButton[variant="primary"]:disabled,
+QPushButton[variant="run"]:disabled, QPushButton[variant="apply"]:disabled,
+QPushButton[variant="save"]:disabled, QPushButton[variant="neutral"]:disabled,
+QPushButton[variant="danger"]:disabled { background-color: {{surface.disabled}}; color: {{text.disabled}}; }
+/* Busy (ui/busy_indicator.set_button_busy): disabled so it cannot be clicked twice, but keeps its role colour. */
+QPushButton[variant="move"][busy="true"]:disabled { background-color: {{variant.move.bg}}; color: {{text.strong}}; }
+QPushButton[variant="primary"][busy="true"]:disabled { background-color: {{variant.primary.bg}}; color: {{text.strong}}; }
+QPushButton[variant="run"][busy="true"]:disabled { background-color: {{variant.run.bg}}; color: {{text.strong}}; }
+QPushButton[variant="apply"][busy="true"]:disabled { background-color: {{variant.apply.bg}}; color: {{text.strong}}; }
+QPushButton[variant="save"][busy="true"]:disabled { background-color: {{variant.save.bg}}; color: {{text.on_save}}; }
+QPushButton[variant="neutral"][busy="true"]:disabled { background-color: {{variant.neutral.bg}}; color: {{text.strong}}; }
+QPushButton[variant="danger"][busy="true"]:disabled { background-color: {{variant.danger.bg}}; color: {{text.strong}}; }
+
+QLabel[status="idle"] { color: {{status.idle}}; }
+QLabel[status="running"] { color: {{status.running}}; }
+QLabel[status="success"] { color: {{status.success}}; }
+QLabel[status="warning"] { color: {{status.warning}}; }
+QLabel[status="error"] { color: {{status.error}}; }
+
+QLabel[tone="value"] { color: {{tone.value}}; }
+QLabel[tone="section"] { color: {{tone.section}}; }
+QLabel[tone="headline"] { color: {{tone.headline}}; }
+QLabel[tone="guide"] { color: {{tone.guide}}; }
+
+/* Keyboard focus ring (ui/theme.install_focus_ring sets focus_visible on Tab focus only). Last, so it wins
+   over hover; a widget whose own sheet sets a border keeps that border. */
+QPushButton[focus_visible="true"] { border: 2px solid {{tone.value}}; }
+QCheckBox[focus_visible="true"]::indicator { border: 2px solid {{tone.value}}; }
+QComboBox[focus_visible="true"] { border: 1px solid {{tone.value}}; }

@@ -1,4 +1,4 @@
-from core.storage import camera_intrinsics_path, camera_intrinsics_serial_path
+from core.storage import camera_intrinsics_serial_path
 from core.storage import ConfigStorage
 from core.camera_processing import RealSenseCamera, CameraUnavailableError
 import pyrealsense2 as rs
@@ -16,7 +16,7 @@ import re
 #debugging flag : must be all false in production
 imshow_when_detect = False
 tcpip_send = False
-# Which values from the calibrated intrinsics file (camera_intrinsics.yaml) override the factory ones:
+# Which values from the unit's calibrated intrinsics file (config/camera_intrinsics/<serial>.yaml) override the factory ones:
 #   "off"             : factory fx, fy, cx, cy and distortion
 #   "principal_point" : calibrated cx, cy only (factory focal length and distortion kept)
 #   "full"            : calibrated fx, fy, cx, cy and distortion
@@ -127,10 +127,6 @@ class Marker_Detection:
             self.detector = cv2.aruco.ArucoDetector(self.dictionary, self.parameters)
         else:
             self.detector = None
-
-    def reset_tracking(self):
-        self.prev_pts_dict = {}
-        self.prev_pnp_rot = {}
 
     # Set camera parameters required for calculation
     def set_intrinsics_param(self, param):
@@ -345,13 +341,14 @@ class Marker_Transform:
         self.simulation_factory = simulation_factory
         self.sim = bool(sim)
         self.camera = None
+        self.camera_error = None    # why the camera did not open, when this fell back to simulation
         self.robot = robot
         self.robot_version = str(robot_version).removeprefix('v')
         self.rng = np.random.default_rng(42)
         self.marker_detection = Marker_Detection()
         
         # The camera has to be open before the configs load: which model is connected decides which
-        # camera_info.yaml extrinsics and which camera_intrinsics_<model>.yaml apply.
+        # camera_info.yaml extrinsics apply and whose intrinsics file is read.
         # _load_all_configs() used to run first, so self.camera was still None and the connected
         # model was never detected -- neither the bracket extrinsics nor the intrinsics were ever
         # switched when the camera was swapped, and the mismatch warning could never fire.
@@ -360,14 +357,15 @@ class Marker_Transform:
                 self.camera = camera_factory(serial_number=serial_number)
             except (CameraUnavailableError, RuntimeError) as e:
                 print(f"[WARN] Camera unavailable: {e}. Falling back to simulation model.")
+                self.camera_error = str(e)
                 self.sim = True
 
         # Load configs globally in the wrapper class
         self._load_all_configs()
         
         # Setup Transforms
-        tf_vec_l = self.markers_config.get("Tf_to_marker_left", self.markers_config.get("Tf_to_marker", [0.022, 0.0, 0.18, 180.0, 0.0, -90.0]))
-        tf_vec_r = self.markers_config.get("Tf_to_marker_right", self.markers_config.get("Tf_to_marker", [0.022, 0.0, 0.18, 180.0, 0.0, -90.0]))
+        tf_vec_l = self.markers_config.get("Tf_to_marker_left", [0.022, 0.0, 0.18, 180.0, 0.0, -90.0])
+        tf_vec_r = self.markers_config.get("Tf_to_marker_right", [0.022, 0.0, 0.18, 180.0, 0.0, -90.0])
         head_base_vec = self.camera_config.get("head_base_to_cam", [0.009, -0.09, -0.085, 159.0, 0.0, 180.0])
         print(tf_vec_l)
         
@@ -577,14 +575,12 @@ class Marker_Transform:
         Order matters: the RealSense is already open here, so `camera.device_name` names the
         model. Everything keys off the model *family* (`D435i`/`D435f` -> `D435`), because the
         variants share one housing, one bracket and one set of optics; only the three-digit body
-        number matters. Both stores follow the same rule:
+        number matters. The bracket extrinsics are the family's entry in camera_info.yaml; the
+        intrinsics are the unit's own (config/camera_intrinsics/<serial>.yaml) or the factory ones.
 
-          * bracket extrinsics -> the family's entry in camera_info.yaml
-          * intrinsics         -> config/camera_intrinsics_<family>.yaml
-
-        When a store has nothing for the connected family, this records it on
-        `extrinsics_missing` / `intrinsics_missing` for the UI to report, and leaves the values
-        alone rather than guessing. Startup continues either way.
+        When camera_info.yaml has nothing for the connected family, this records it on
+        `extrinsics_missing` for the UI to report, and leaves the values alone rather than guessing.
+        Startup continues either way.
         """
         from core.storage import CONFIG_PATHS
         setting_config_path = CONFIG_PATHS.get("setting_yaml")
@@ -595,14 +591,10 @@ class Marker_Transform:
                 setting_config_path = os.path.join(os.path.dirname(base_dir), "config", "setting.yaml")
 
         self.extrinsics_missing = False
-        self.intrinsics_missing = False
-        self.intrinsics_mismatch = False
-        self.calib_device_name = ""
         self.active_intrinsics_path = None
         self.camera_model = None
         # Serial of the connected unit (None in simulation), whether its own intrinsics file was
-        # found, and where the intrinsics in use came from: "serial", "model", "file" (simulation /
-        # no camera) or "factory".
+        # found, and where the intrinsics in use came from: "serial" or "factory" (None with no camera).
         self.camera_serial = getattr(self.camera, "serial_number", None) or None
         self.intrinsics_serial_matched = False
         self.intrinsics_source = None
@@ -661,8 +653,8 @@ class Marker_Transform:
                 # setting.yaml record which model the live extrinsics were derived from, so they
                 # are what decides whether the live values still belong to this camera:
                 #
-                #   nominals match  -> the live values are this model's nominal plus a Step 1.5 /
-                #                      Step 2 calibration (or a hand measurement). Keep them;
+                #   nominals match  -> the live values are this model's nominal plus a Step 2 /
+                #                      Step 3 calibration (or a hand measurement). Keep them;
                 #                      overwriting on every launch silently threw them away.
                 #   nominals differ -> they came from a different camera. Reload the nominal.
                 #
@@ -707,7 +699,7 @@ class Marker_Transform:
 
                 # The nominals are the CAD numbers for whichever camera is mounted now, so they
                 # track camera_info.yaml unconditionally. Nothing refreshed them before, and
-                # Step 1.5 / Step 2 anchor their baseline to them -- a D405 nominal left behind
+                # Step 2 / Step 3 anchor their baseline to them -- a D405 nominal left behind
                 # meant a D435 was being calibrated against the wrong CAD pose.
                 if info_mount is not None and is_diff(camera_config.get("mount_to_cam_nominal"), info_mount):
                     camera_config["mount_to_cam_nominal"] = list(info_mount)
@@ -733,10 +725,6 @@ class Marker_Transform:
 
             self.camera_config = camera_config
             self.markers_config = config_data.get("marker", {}) or {}
-            # Legacy fallback
-            for lk in ["Tf_to_marker_left", "Tf_to_marker_right", "Tf_to_marker_left_v12", "Tf_to_marker_right_v12", "Tf_to_marker_left_v13", "Tf_to_marker_right_v13"]:
-                if lk not in self.markers_config and lk in camera_config:
-                    self.markers_config[lk] = camera_config[lk]
             self.marker_detection.markers_config = self.markers_config
             print(f"- Loaded Setting Config from {os.path.basename(setting_config_path)}")
             print(f"  * head_base_to_cam: {camera_config.get('head_base_to_cam')}")
@@ -749,179 +737,42 @@ class Marker_Transform:
             self.markers_config = {}
 
     def _resolve_camera_intrinsics(self):
-        """Point `active_intrinsics_path` at the intrinsics belonging to the connected model.
+        """Point `active_intrinsics_path` at the connected unit's own calibration,
+        config/camera_intrinsics/<serial>.yaml, the only intrinsics file there is (user, 2026-12-01).
 
-        camera_intrinsics.yaml is the working file the detector reads; camera_intrinsics_<family>.yaml
-        is each model's saved calibration. When the working file belongs to another model, the
-        outgoing one is archived to its own store and this model's store is copied in. With no
-        store for this model, `active_intrinsics_path` stays None so the camera's factory
-        intrinsics are used -- another model's numbers are far worse than none.
+        Without one the camera's factory intrinsics are used: another unit's calibration is worse than
+        none -- two D405s here differ by 16 px (1.4 deg) in cy, and the camera angles are held at the
+        design in Step 2 / Step 3, so that error lands on the joints (2026-11-24). With no camera
+        (simulation) no intrinsics are involved.
         """
-        working = camera_intrinsics_path()
-        working_data = {}
-        if os.path.exists(working):
-            try:
-                working_data = ConfigStorage.load(working) or {}
-            except Exception as e:
-                print(f"[WARNING] Failed to parse camera_intrinsics.yaml: {e}")
-        self.calib_device_name = working_data.get("device_name", "")
-        working_family = camera_model_family(self.calib_device_name)
-
+        self.active_intrinsics_path = None
+        self.intrinsics_serial_matched = False
+        self.intrinsics_source = None
         if self.camera_model is None:
-            # No camera (simulation, or it failed to open): keep whatever is on file.
-            self.active_intrinsics_path = working if working_data else None
-            self.intrinsics_source = "file" if working_data else None
             return
-
-        if self._use_serial_intrinsics(working, working_data, working_family):
-            return
-
-        if working_family == self.camera_model:
-            self.active_intrinsics_path = working if working_data else None
-            self.intrinsics_missing = not working_data
-            self.intrinsics_source = "model" if working_data else "factory"
-            return
-
-        self.intrinsics_mismatch = bool(working_family)
-        if working_family:
-            print(f"[WARNING] camera_intrinsics.yaml holds '{self.calib_device_name}' intrinsics but a "
-                  f"'{self.camera_model}' is connected.")
-
-        store = camera_intrinsics_path(self.camera_model)
-        source = store
-        if not os.path.exists(source) and getattr(sys, "frozen", False):
-            # A frozen build seeds config/ next to the executable from the bundle on first run.
-            # If that copy never happened -- a read-only install folder, a partial first run --
-            # the model's store is still readable inside the bundle, same fallback camera_info
-            # already uses. Without it a packaged build silently drops to factory intrinsics.
-            bundled = os.path.join(sys._MEIPASS, "config", os.path.basename(store))
-            if os.path.exists(bundled):
-                source = bundled
-                print(f"[INFO] config/ was not seeded; reading {os.path.basename(store)} from the bundle.")
-        store_data = None
-        if os.path.exists(source):
-            try:
-                store_data = ConfigStorage.load(source) or {}
-                if "camera_matrix" not in store_data:
-                    raise KeyError("camera_matrix")
-            except Exception as e:
-                store_data = None
-                print(f"[ERROR] Failed to read {source}: {e}")
-
-        if store_data is None:
-            self.intrinsics_missing = True
-            self.active_intrinsics_path = None
-            self.intrinsics_source = "factory"
-            print(f"[ERROR] No intrinsics calibration for '{self.camera_model}' "
-                  f"({os.path.basename(store)} not found or unusable). Falling back to the camera's "
-                  f"factory intrinsics -- run the Step 1 intrinsics calibration and save it.")
-            return
-
-        # Archive whatever camera_intrinsics.yaml held before replacing it, so swapping back does
-        # not lose that calibration. A file with no device_name cannot be attributed to a model --
-        # versions before the model stores existed wrote none -- and gating the archive on a known
-        # model meant exactly those files were overwritten without a copy. Park them under a
-        # timestamp instead; the replacement is stamped with a device_name, so this runs once.
-        if working_data:
-            outgoing = (camera_intrinsics_path(working_family) if working_family
-                        else camera_intrinsics_path(f"unknown_{time.strftime('%Y%m%d_%H%M%S')}"))
-            try:
-                ConfigStorage.save(outgoing, working_data)
-                print(f"[INFO] Archived the previous "
-                      f"{working_family or 'unidentified'} intrinsics to {os.path.basename(outgoing)}")
-            except Exception as e:
-                print(f"[WARNING] Could not archive the previous intrinsics to {outgoing}: {e}")
-
-        store_data["device_name"] = self.camera_model
-        self.intrinsics_source = "model"
-        try:
-            ConfigStorage.save(working, store_data)
-            ConfigStorage.save(store, store_data)
-            self.active_intrinsics_path = working
-            self.intrinsics_mismatch = False
-            self.calib_device_name = self.camera_model
-            print(f"[INFO] Loaded the '{self.camera_model}' intrinsics from {os.path.basename(store)} "
-                  f"into camera_intrinsics.yaml")
-        except Exception as e:
-            # Still usable read-only even if the working copy could not be written.
-            self.active_intrinsics_path = store
-            print(f"[WARNING] Could not update camera_intrinsics.yaml ({e}); "
-                  f"reading {os.path.basename(store)} directly.")
-
-    def _use_serial_intrinsics(self, working, working_data, working_family):
-        """Use this unit's own calibration, config/camera_intrinsics/<serial>.yaml, when it has one
-        (or when the working file is already stamped with its serial). Returns False to fall back
-        to the per-model store. The outgoing working file is archived first, as for a model swap.
-        """
-        serial = self.camera_serial
-        if not serial:
-            return False
-        path = camera_intrinsics_serial_path(serial)
-        data = None
+        self.intrinsics_source = "factory"
+        path = camera_intrinsics_serial_path(self.camera_serial)
         if path and os.path.exists(path):
             try:
-                data = ConfigStorage.load(path) or {}
-                if "camera_matrix" not in data:
+                if "camera_matrix" not in (ConfigStorage.load(path) or {}):
                     raise KeyError("camera_matrix")
             except Exception as e:
-                data = None
                 print(f"[ERROR] Failed to read {path}: {e}")
-        if data is None:
-            if working_data and str(working_data.get("serial_number") or "") == str(serial) \
-                    and "camera_matrix" in working_data:
-                data, path = working_data, working
             else:
-                print(f"[INFO] No intrinsics calibrated for camera S/N {serial}; using the "
-                      f"'{self.camera_model}' model calibration if there is one.")
-                return False
-
-        if working_data and path != working:
-            other = working_data.get("serial_number")
-            if other and str(other) != str(serial):
-                outgoing = camera_intrinsics_serial_path(other)
-                if outgoing and os.path.exists(outgoing):
-                    outgoing = None      # that unit's own file already holds it
-            elif not other and working_family != self.camera_model:
-                outgoing = (camera_intrinsics_path(working_family) if working_family
-                            else camera_intrinsics_path(f"unknown_{time.strftime('%Y%m%d_%H%M%S')}"))
-            else:
-                outgoing = None          # same model, no serial: the model store keeps it
-            if outgoing:
-                try:
-                    os.makedirs(os.path.dirname(outgoing), exist_ok=True)
-                    ConfigStorage.save(outgoing, working_data)
-                    print(f"[INFO] Archived the previous intrinsics to {outgoing}")
-                except Exception as e:
-                    print(f"[WARNING] Could not archive the previous intrinsics to {outgoing}: {e}")
-
-        data = dict(data)
-        data["device_name"] = self.camera_model
-        data["serial_number"] = str(serial)
-        self.active_intrinsics_path = working
-        if path != working:
-            try:
-                ConfigStorage.save(working, data)
-            except Exception as e:
                 self.active_intrinsics_path = path
-                print(f"[WARNING] Could not update camera_intrinsics.yaml ({e}); reading {path} directly.")
-        self.calib_device_name = self.camera_model
-        self.intrinsics_missing = False
-        self.intrinsics_mismatch = False
-        self.intrinsics_serial_matched = True
-        self.intrinsics_source = "serial"
-        print(f"[INFO] Loaded the intrinsics calibrated for camera S/N {serial} ({self.camera_model}).")
-        return True
+                self.intrinsics_serial_matched = True
+                self.intrinsics_source = "serial"
+                print(f"[INFO] Loaded the intrinsics calibrated for camera S/N {self.camera_serial} ({self.camera_model}).")
+                return
+        print(f"[INFO] Camera S/N {self.camera_serial} has no intrinsics of its own; using its factory "
+              f"intrinsics. Run the intrinsics calibration and save it to register this unit.")
 
     def reload_saved_intrinsics(self):
-        """Re-read the intrinsics files and apply them to the detector, as a reconnect would.
+        """Re-read the unit's intrinsics file and apply it to the detector, as a reconnect would.
 
         For a save made while the camera is open: the unit's new S/N file was otherwise not
         recognized (source, registered or not) until the camera was reconnected.
         Returns True when a calibration file was applied."""
-        self.intrinsics_missing = False
-        self.intrinsics_mismatch = False
-        self.intrinsics_serial_matched = False
-        self.intrinsics_source = None
         self._resolve_camera_intrinsics()
         return self.apply_calibrated_intrinsics(self.active_intrinsics_path)
 
@@ -1157,11 +1008,6 @@ BRACKET_VERSION_MARGIN_DEG = 2.0
 def normalize_robot_version(version):
     """'v1.3' / '1.3' / 1.3 -> '1.3'."""
     return str(version).replace("v", "").strip()
-
-
-def marker_bracket_nominal_key(side, version):
-    """setting.yaml key holding the CAD nominal marker bracket for one robot version."""
-    return f"Tf_to_marker_{side}_v{normalize_robot_version(version).replace('.', '')}"
 
 
 def _is_pose(value):

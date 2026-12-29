@@ -19,7 +19,7 @@ fi
 # Python 3.12 (setup.py); Ubuntu 22.04's system python3 is 3.10.
 if ! python3 -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)'; then
     echo "[ERROR] Python 3.12 is needed, found $(python3 --version 2>&1)."
-    echo "        Create .venv with python3.12 (Ubuntu 22.04: deadsnakes PPA) or run scripts/linux/build_linux.sh."
+    echo "        Run first: bash scripts/linux/setup_env.sh"
     exit 1
 fi
 

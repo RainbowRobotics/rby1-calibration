@@ -20,7 +20,7 @@ echo "   pyrealsense2 $TAG for .venv (aarch64)"
 echo "==================================================="
 
 [ "$(uname -m)" = "aarch64" ] || fail "This is for aarch64 (Jetson / UPC). Windows and x86_64 Linux get pyrealsense2 from requirements.txt."
-[ -x "$PY" ] || fail ".venv not found. Create it first (README, Linux step 5: python3.12 -m venv .venv)."
+[ -x "$PY" ] || fail ".venv not found. Run bash scripts/linux/setup_env.sh, which also starts this script."
 "$PY" -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else 1)' \
     || fail ".venv is $("$PY" --version 2>&1), Python 3.12 is needed."
 

@@ -7,14 +7,7 @@ from core.storage import CONFIG_PATHS
 
 DEFAULT_UI_DROPDOWNS = {
     "robot_models": ["a", "m"],
-    "arm_sides": ["Right Arm", "Left Arm"],
-    "marker_axes": ["Axis 6 (Yaw Sweep, ±20°)", "Axis 5 (Pitch Sweep, ±10°)"],
-    "joint_modes_v13": ["wrist_roll_v13 (6-Axis Sweep)", "wrist_pitch_v13 (5-Axis Sweep)", "elbow (3-Axis Sweep)"],
-    "joint_modes_v12": ["wrist_yaw2 (6-Axis Sweep)", "wrist_pitch (5-Axis Sweep)", "elbow (3-Axis Sweep)"]
 }
-
-_CACHED_STYLESHEET = None
-
 
 def load_ui_dropdowns(config_path=None) -> dict:
     """Load dropdown choices from ui_dropdowns.yaml with fallback to defaults."""
@@ -33,29 +26,8 @@ def load_ui_dropdowns(config_path=None) -> dict:
     return DEFAULT_UI_DROPDOWNS.copy()
 
 
-def load_stylesheet(config_path=None, reload=False) -> str:
-    """Load dark QSS stylesheet from config/ui_config/dark_theme.qss."""
-    global _CACHED_STYLESHEET
-    if _CACHED_STYLESHEET is not None and not reload:
-        return _CACHED_STYLESHEET
-
-    if config_path is None:
-        config_path = CONFIG_PATHS.get("dark_theme_qss")
-
-    if config_path and os.path.exists(config_path):
-        try:
-            with FileStorage.open(config_path, "r", encoding="utf-8") as f:
-                _CACHED_STYLESHEET = f.read()
-                return _CACHED_STYLESHEET
-        except Exception as e:
-            print(f"[Language] Warning: Failed to load stylesheet from {config_path}: {e}")
-
-    return ""
-
-
 # Global loaded constants for direct import
 UI_DROPDOWNS = load_ui_dropdowns()
-DARK_STYLESHEET = load_stylesheet()
 
 
 class LanguageManager(QObject):
@@ -104,7 +76,7 @@ class LanguageManager(QObject):
         import sys
         if not getattr(sys, "frozen", False) or not hasattr(sys, "_MEIPASS"):
             return
-        bundled = os.path.join(sys._MEIPASS, "config", "ui_config", "i18n.yaml")
+        bundled = os.path.join(sys._MEIPASS, "ui", "i18n.yaml")
         if not os.path.exists(bundled) or (config_path and os.path.abspath(bundled) == os.path.abspath(config_path)):
             return
         try:
@@ -135,10 +107,6 @@ class LanguageManager(QObject):
         if self.current_lang != lang_code:
             self.current_lang = lang_code
             self.language_changed.emit(self.current_lang)
-
-    @property
-    def is_korean(self) -> bool:
-        return self.current_lang == "ko"
 
     def get(self, key, lang=None, default=None, **kwargs):
         if lang is None:

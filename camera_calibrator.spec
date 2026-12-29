@@ -1,16 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 from pathlib import Path
+import importlib.util
 import platform
 
 datas_rby, binaries_rby, hiddenimports_rby = collect_all('rby1_sdk')
 
 # img/: only the app's own pictures; img/wizard_ui (manual screenshots) stays out of the executable.
 # The ChArUco board PDF sits at the bundle root, where the wizard's "open the board file" button looks.
+# ui/: only the UI texts and theme (i18n.yaml, ui_dropdowns.yaml, dark_theme.qss); the .py modules go in the archive.
 datas = [
     ('config', 'config'),
     ('calib.io_charuco_297x210_5x8_36_27_DICT_5X5.pdf', '.'),
-] + [(str(p), 'img') for p in sorted(Path('img').iterdir()) if p.is_file()] + datas_rby
+    ('manual/rby1_high_speed_gripper_manual.pdf', 'manual'),
+] + [(str(p), 'img') for p in sorted(Path('img').iterdir()) if p.is_file()] \
+  + [(str(p), 'ui') for p in sorted(Path('ui').iterdir()) if p.suffix in ('.yaml', '.qss')] + datas_rby
 
 binaries = [] + binaries_rby
 hiddenimports = [
@@ -46,12 +50,22 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# Loading picture while the one-file executable unpacks itself; ui/startup.py closes it.
+# PyInstaller draws it with Tk, so a build PC without tkinter gets an executable without it.
+splash = []
+if importlib.util.find_spec('_tkinter'):
+    picture = Splash('img/loading.png', binaries=a.binaries, datas=a.datas, text_pos=None)
+    splash = [picture, picture.binaries]
+else:
+    print('[WARN] tkinter is missing: building without the loading picture.')
+
 arch = platform.machine()  # 'x86_64' (Linux) or 'AMD64' (Windows) or 'aarch64' (Jetson)
 exe_name = f'camera_calibrator_{arch}'
 
 exe = EXE(
     pyz,
     a.scripts,
+    *splash,
     a.binaries,
     a.datas,
     [],

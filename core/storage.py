@@ -155,114 +155,43 @@ class ConfigStorage:
         return yaml.dump(data, Dumper=_Dumper, default_flow_style=False,
                          sort_keys=False, allow_unicode=True, width=4096)
 
-    @staticmethod
-    def update_camera_key_in_lines(lines_list, key_str, new_vals_list):
-        cam_idx = -1
-        for idx, line in enumerate(lines_list):
-            if line.strip().startswith("camera:"):
-                cam_idx = idx
-                break
-        
-        new_val_str = f"[{new_vals_list[0]:.5f}, {new_vals_list[1]:.5f}, {new_vals_list[2]:.5f}, {new_vals_list[3]:.2f}, {new_vals_list[4]:.2f}, {new_vals_list[5]:.2f}]"
-        key_found = False
-        if cam_idx != -1:
-            i = cam_idx + 1
-            while i < len(lines_list):
-                line = lines_list[i]
-                stripped = line.strip()
-                if not stripped:
-                    i += 1
-                    continue
-                if not line.startswith((" ", "\t")) and not stripped.startswith("#"):
-                    break
-                
-                if stripped.startswith(f"{key_str}:"):
-                    comment = ""
-                    if "#" in line:
-                        comment_idx = line.find("#")
-                        comment = " " + line[comment_idx:].rstrip()
-                    
-                    indent = len(line) - len(line.lstrip())
-                    lines_list[i] = " " * indent + f"{key_str}: {new_val_str}{comment}\n"
-                    # Clean up any legacy multiline list items (- val) belonging to this key
-                    j = i + 1
-                    while j < len(lines_list):
-                        sub_line = lines_list[j]
-                        sub_stripped = sub_line.strip()
-                        sub_indent = len(sub_line) - len(sub_line.lstrip())
-                        if sub_stripped.startswith("-") and sub_indent > indent:
-                            del lines_list[j]
-                        else:
-                            break
-                    key_found = True
-                    break
-                i += 1
-        
-        if not key_found:
-            if cam_idx == -1:
-                lines_list.append("camera:\n")
-                lines_list.append(f"  {key_str}: {new_val_str}\n")
-            else:
-                lines_list.insert(cam_idx + 1, f"  {key_str}: {new_val_str}\n")
+class OldVersionError(ValueError):
+    """A file written by an older app version. Old formats are refused, not read (user, 2026-12-09)."""
 
 
-    @staticmethod
-    def update_marker_key_in_lines(lines_list, key_str, new_vals_list):
-        marker_idx = -1
-        for idx, line in enumerate(lines_list):
-            if line.strip().startswith("marker:"):
-                marker_idx = idx
-                break
-        
-        new_val_str = f"[{new_vals_list[0]:.5f}, {new_vals_list[1]:.5f}, {new_vals_list[2]:.5f}, {new_vals_list[3]:.2f}, {new_vals_list[4]:.2f}, {new_vals_list[5]:.2f}]"
-        key_found = False
-        if marker_idx != -1:
-            i = marker_idx + 1
-            while i < len(lines_list):
-                line = lines_list[i]
-                stripped = line.strip()
-                if not stripped:
-                    i += 1
-                    continue
-                if not line.startswith((" ", "\t")) and not stripped.startswith("#"):
-                    break
-                
-                if stripped.startswith(f"{key_str}:"):
-                    comment = ""
-                    if "#" in line:
-                        comment_idx = line.find("#")
-                        comment = " " + line[comment_idx:].rstrip()
-                    
-                    indent = len(line) - len(line.lstrip())
-                    lines_list[i] = " " * indent + f"{key_str}: {new_val_str}{comment}\n"
-                    # Clean up any legacy multiline list items (- val) belonging to this key
-                    j = i + 1
-                    while j < len(lines_list):
-                        sub_line = lines_list[j]
-                        sub_stripped = sub_line.strip()
-                        sub_indent = len(sub_line) - len(sub_line.lstrip())
-                        if sub_stripped.startswith("-") and sub_indent > indent:
-                            del lines_list[j]
-                        else:
-                            break
-                    key_found = True
-                    break
-                i += 1
-        
-        if not key_found:
-            if marker_idx == -1:
-                lines_list.append("marker:\n")
-                lines_list.append(f"  {key_str}: {new_val_str}\n")
-            else:
-                lines_list.insert(marker_idx + 1, f"  {key_str}: {new_val_str}\n")
+def _refuse_old(path, reasons):
+    if reasons:
+        raise OldVersionError(f"{path}: file version is too old ({'; '.join(reasons)}). "
+                              "Bring it to the current format; old formats are no longer read.")
 
+
+def check_setting_version(config, path="setting.yaml"):
+    camera, marker = config.get("camera") or {}, config.get("marker") or {}
+    reasons = []
+    if any(str(key).startswith("Tf_to_marker") for key in camera):
+        reasons.append("marker brackets under 'camera:', now under 'marker:'")
+    if "Tf_to_marker" in marker:
+        reasons.append("single 'Tf_to_marker', now Tf_to_marker_left / _right")
+    if "step2" in config and "step3" not in config:
+        reasons.append("section 'step2:', now 'step3:' (stages renumbered 2026-12-04)")
+    _refuse_old(path, reasons)
+
+
+def check_ready_poses_version(config, path="ready_poses.yaml"):
+    old = sorted(str(version) for version, block in config.items()
+                 if isinstance(block, dict) and "step2_wrist_diversity" in block)
+    if old:
+        _refuse_old(path, [f"'step2_wrist_diversity' under {', '.join(old)}, now 'step3_wrist_diversity'"])
 
 
 class ResultStorage:
     @staticmethod
     def load(path):
         with FileStorage.open(path, encoding="utf-8") as stream:
-            return json.load(stream)
+            data = json.load(stream)
+        if isinstance(data, dict) and "head_step1_5_offset_deg" in data:
+            _refuse_old(path, ["'head_step1_5_offset_deg', now 'head_step2_offset_deg' (stages renumbered 2026-12-04)"])
+        return data
 
     @staticmethod
     def save(path, data):
@@ -283,11 +212,13 @@ class DatasetStorage:
     @staticmethod
     def load_calibration(path):
         data = DatasetStorage.load(path)
-        return data.get("q_arm", data.get("q")), data.get("q_head"), data["marker"]
+        if "q_arm" not in data:
+            _refuse_old(path, ["joint angles stored as 'q', now 'q_arm'"])
+        return data["q_arm"], data.get("q_head"), data["marker"]
 
     @staticmethod
     def save_calibration(path, q_arm, T_meas, q_head=None):
-        arrays = {"q": q_arm, "q_arm": q_arm, "marker": T_meas}
+        arrays = {"q_arm": q_arm, "marker": T_meas}
         if q_head is not None:
             arrays["q_head"] = q_head
         DatasetStorage.save(path, **arrays)
@@ -311,19 +242,21 @@ class StoragePaths:
         """Explicit startup operation; path lookup/import never writes to disk."""
         if not getattr(sys, "frozen", False):
             return
-        for source in (Path(sys._MEIPASS) / "config").rglob("*"):
-            if source.is_file():
-                destination = StoragePaths.root / "config" / source.relative_to(Path(sys._MEIPASS) / "config")
-                if not destination.exists():
-                    FileStorage.copy(source, destination)
+        # ui/ holds the editable UI texts and theme (moved from config/ui_config on 2026-12-02).
+        for folder in ("config", "ui"):
+            for source in (Path(sys._MEIPASS) / folder).rglob("*"):
+                if source.is_file():
+                    destination = StoragePaths.root / folder / source.relative_to(Path(sys._MEIPASS) / folder)
+                    if not destination.exists():
+                        FileStorage.copy(source, destination)
 
 
 CONFIG_PATHS = {key: str(StoragePaths.root / path) for key, path in {
     "setting_yaml": "config/setting.yaml", "camera_info": "config/camera_info.yaml",
-    "ready_poses_yaml": "config/ready_poses.yaml", "camera_intrinsics": "config/camera_intrinsics.yaml",
-    "simulation_yaml": "config/simulation.yaml", "ui_config_dir": "config/ui_config",
-    "i18n_yaml": "config/ui_config/i18n.yaml", "ui_dropdowns_yaml": "config/ui_config/ui_dropdowns.yaml",
-    "dark_theme_qss": "config/ui_config/dark_theme.qss", "result_dir": "result/result_step2",
+    "ready_poses_yaml": "config/ready_poses.yaml", "camera_intrinsics_dir": "config/camera_intrinsics",
+    "simulation_yaml": "config/simulation.yaml", "ui_config_dir": "ui",
+    "i18n_yaml": "ui/i18n.yaml", "ui_dropdowns_yaml": "ui/ui_dropdowns.yaml",
+    "dark_theme_qss": "ui/dark_theme.qss", "theme_yaml": "ui/theme.yaml", "result_dir": "result/result_step3",
     "plot_dir": "result/result_img", "txt_dir": "result/result_txt", "log_dir": "result/result_log",
 }.items()}
 
@@ -347,63 +280,37 @@ class SessionLog:
             stream.write(f"[{now:%H:%M:%S}] {message}\n")
 
 
-def camera_intrinsics_path(family=None):
-    """Path of the working intrinsics file, or of one model family's saved calibration.
-
-    `camera_intrinsics.yaml` is what the detector reads; `camera_intrinsics_<family>.yaml`
-    (e.g. `camera_intrinsics_d435.yaml`) is where each camera model's calibration is kept, so
-    swapping cameras back and forth does not destroy either one. The family is always the bare
-    body number, so a D435i and a D435f share the single `_d435` file.
-    """
-    working = CONFIG_PATHS["camera_intrinsics"]
-    if not family:
-        return working
-    root, ext = os.path.splitext(working)
-    return f"{root}_{str(family).lower()}{ext}"
-
-
 def camera_intrinsics_serial_path(serial):
     """Path of one camera unit's own intrinsics: config/camera_intrinsics/<serial>.yaml.
 
     2026-09-30: two units of the same model differ enough that a new camera should get its own
-    calibration; a file named after the serial is used before the per-model store. Camera serials
-    are allowed in config (user decision); robot serials and robot constants are not.
+    calibration. Since 2026-12-01 it is the only intrinsics file. Camera serials are allowed in
+    config (user decision); robot serials and robot constants are not.
     """
     if not serial:
         return None
     safe = "".join(ch for ch in str(serial) if ch.isalnum() or ch in "-_")
     if not safe:
         return None
-    return os.path.join(os.path.dirname(CONFIG_PATHS["camera_intrinsics"]), "camera_intrinsics", f"{safe}.yaml")
+    return os.path.join(CONFIG_PATHS["camera_intrinsics_dir"], f"{safe}.yaml")
 
 
 def save_camera_intrinsics(data, family=None, serial=None):
-    """Write a calibration to the working file, the model store and (with a serial) the unit's own
-    file, which is always overwritten so a recalibration is not undone at the next start.
-    Returns the paths written."""
+    """Write a calibration to the unit's own file, config/camera_intrinsics/<serial>.yaml (always
+    overwritten, so a recalibration is not undone at the next start). Returns the path written."""
+    serial_path = camera_intrinsics_serial_path(serial)
+    if not serial_path:
+        raise ValueError("The camera's serial number is unknown, so there is no file to save its intrinsics to.")
     data = dict(data)
     if family:
         data["device_name"] = family
-    if serial:
-        data["serial_number"] = str(serial)
-    paths = [camera_intrinsics_path()]
-    if family:
-        paths.append(camera_intrinsics_path(family))
-    serial_path = camera_intrinsics_serial_path(serial)
-    if serial_path:
-        os.makedirs(os.path.dirname(serial_path), exist_ok=True)
-        paths.append(serial_path)
-    for path in paths:
-        ConfigStorage.save(path, data)
-    return paths
+    data["serial_number"] = str(serial)
+    os.makedirs(os.path.dirname(serial_path), exist_ok=True)
+    ConfigStorage.save(serial_path, data)
+    return serial_path
 
 
 class ArtifactStorage:
-    @staticmethod
-    def read_image(path, *args):
-        import cv2
-        return cv2.imread(str(path), *args)
-
     @staticmethod
     def save_image(path, image, *args):
         import cv2

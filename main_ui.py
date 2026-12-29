@@ -7,7 +7,12 @@ import argparse
 import threading
 import traceback
 import datetime
+import time
 from pathlib import Path
+
+from ui.startup import startup_finished, watch_startup
+if __name__ == "__main__":
+    watch_startup()  # before the heavy imports, which can fail too
 
 # =============================================================================
 # 2. Path Configuration & Asset Helper (PyInstaller 번들 및 core 모듈 경로 등록)
@@ -46,13 +51,13 @@ D2R = np.pi / 180.0
 # =============================================================================
 # 4. GUI Framework - PySide6 / Qt (위젯, 레이아웃, 그래픽스, 비동기 스레드)
 # =============================================================================
-from PySide6.QtCore import Qt, QTimer, QThread, Signal
+from PySide6.QtCore import QRectF, Qt, QTimer, QThread, Signal
 from PySide6.QtWidgets import (
     QApplication, QWidget, QDialog, QMessageBox, QInputDialog,
     QVBoxLayout, QHBoxLayout, QGridLayout,
     QPushButton, QTextEdit, QLabel, QGroupBox, QComboBox, QCheckBox,
     QLineEdit, QSpinBox, QSlider, QTabWidget, QTableWidget, QHeaderView,
-    QTableWidgetItem, QSizePolicy, QStackedWidget, QButtonGroup, QScrollArea, QFrame
+    QTableWidgetItem, QSizePolicy, QButtonGroup, QScrollArea, QFrame
 )
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QFont, QPixmap, QImage, QGuiApplication, QFontDatabase
@@ -62,30 +67,37 @@ from PySide6.QtGui import (
 # 5. Core Application Modules (설정 경로, 다국어 I18n, 테마 스타일시트, 위자드)
 # =============================================================================
 from core.storage import CONFIG_PATHS, SessionLog, StoragePaths
-from core.language import UI_DROPDOWNS, DARK_STYLESHEET, LanguageManager, tr
+from core.language import UI_DROPDOWNS, LanguageManager, tr
+from ui.theme import DARK_STYLESHEET, bgr, color, install_focus_ring, install_ui_scaler, set_role
 from ui.wizard_widget import CalibrationWizardWidget
+from ui.performance_check_panel import PerformanceCheckPanel
 from ui.marker_monitor_panel import MarkerMonitorPanel
-from ui.busy_indicator import BusyIndicator
+from ui.busy_indicator import BusyIndicator, set_button_busy
+from ui.checker_size_input import CheckerSizeInput
+from ui.toggle_switch import ToggleSwitch
 
 # =============================================================================
 # 6. Computer Vision & Calibration Logic (마커 검출 및 카메라/관절 캘리브레이터)
 # =============================================================================
-from ui.core_bridge import Step2ZeroPoseCheckWorker, CheckCalibrationStateWorker, idle_core_action
-from ui.core_bridge import FullAutoReadyWorker, HeadCamReadyWorker, ManualHeadWorker, MoveToReadyWorker, GripperPoseWorker
-from ui.core_bridge import AutoExposureWorker
-from ui.core_bridge import HomeOffsetResetWorker, Step2ApplyHomeOffsetWorker, Step2InitPoseWorker
+from ui.core_bridge import Step3ZeroPoseCheckWorker, CheckCalibrationStateWorker, idle_core_action
+from ui.core_bridge import FullAutoReadyWorker, HeadCamReadyWorker, GripperPoseWorker
+from ui.core_bridge import AutoExposureWorker, call_off_ui_thread
+from ui.core_bridge import HomeOffsetResetWorker, Step3ApplyHomeOffsetWorker, Step3InitPoseWorker
 from core.storage import ResultStorage, ConfigStorage
 from core.calibration.calibration_core import CalibrationCore
-from ui.core_bridge import CoreBridge, SequenceWorker, FullAutoWorker, HeadCamSweepWorker, JointCalibrationWorker, MarkerCalibrationWorker, Step2AutoMotionWorker, Step2CalculateWorker
+from ui.core_bridge import CoreBridge, SequenceWorker, FullAutoWorker, HeadCamSweepWorker, PerformanceCheckWorker, Step3AutoMotionWorker, Step3CalculateWorker
 from core.storage import FileStorage
 from core.storage import save_camera_intrinsics
 from core.calibration import BaseCalibrator, IntrinsicsCalibrator
 from core.robot.home_offset import load_offset_from_json
 
-from core.calibration.data import (get_arm_config, get_both_arm_config, get_head_config, load_npz_dataset,
-                                   load_step2_plan_options, load_step2_wrist_diversity, save_npz_dataset,
+from core.calibration.data import (get_both_arm_config, get_head_config, load_npz_dataset,
+                                   load_step3_plan_options, load_step3_wrist_diversity, save_npz_dataset,
+                                   old_version_problems,
                                    validate_dataset)
 from core.robot.motion import AutoCollectionConfig, build_incremental_motion_plan, reset_motion_state
+
+INTRINSICS_HINT_PERIOD_S = 0.2
 
 
 # =========================================================================
@@ -143,15 +155,16 @@ class IndicatorWidget(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        color = QColor(0, 230, 118) if self.is_detected else QColor(255, 23, 68)
-        painter.setBrush(color)
-        painter.setPen(QPen(Qt.black, 1.5))
-        painter.drawEllipse(2, 2, 26, 26)
+        fill = QColor(color("status.success") if self.is_detected else color("status.error"))
+        painter.setBrush(fill)
+        painter.setPen(QPen(QColor(color("surface.base")), 1.5))
+        # Inside the widget's real size: the UI scaler shrinks the 30 px box, and a fixed 26 px circle was cut off.
+        painter.drawEllipse(QRectF(self.rect()).adjusted(2, 2, -2, -2))
 
 class CameraFeedDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Camera Live Feed")
+        self.setWindowTitle("Live View")
         self.resize(640, 480)
         self.setStyleSheet(DARK_STYLESHEET)
 
@@ -344,13 +357,12 @@ class MarkerRecognitionProblemDialog(QDialog):
         main_layout.addLayout(btn_layout)
 
 class MarkerSpacingDialog(QDialog):
-    """Step 2 init pose: the operator widens the arms while the live marker gap is shown.
+    """Step 3 init pose: the operator widens the arms while the live marker gap is shown.
 
     Red while the gap is below the minimum (or a marker is out of view), green once it is wide
     enough; Done is enabled only while green. The gap itself is measured by the core and passed
     in through update_gap()."""
-    GAP_OK_STYLE = "font-size: 30px; font-weight: bold; color: #66bb6a; padding: 8px;"
-    GAP_BAD_STYLE = "font-size: 30px; font-weight: bold; color: #ef5350; padding: 8px;"
+    GAP_STYLE = "font-size: 30px; font-weight: bold; padding: 8px;"
     CLOSE_CHECK_MS = 200
 
     def __init__(self, parent, min_gap_m, session, stop_event=None):
@@ -378,6 +390,7 @@ class MarkerSpacingDialog(QDialog):
         layout.addWidget(lbl_desc)
 
         self.lbl_gap = QLabel()
+        self.lbl_gap.setStyleSheet(self.GAP_STYLE)
         self.lbl_gap.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.lbl_gap)
 
@@ -426,7 +439,7 @@ class MarkerSpacingDialog(QDialog):
             self.last_gap_m = float(gap)
             self.lbl_gap.setText(tr("dialogs.markers_too_close.gap_value", gap=self.format_gap_cm(gap), min_gap=min_gap))
             wide_enough = gap >= self.min_gap_m
-        self.lbl_gap.setStyleSheet(self.GAP_OK_STYLE if wide_enough else self.GAP_BAD_STYLE)
+        set_role(self.lbl_gap, status="success" if wide_enough else "error")
         self.btn_done.setEnabled(wide_enough)
 
     def accept(self):
@@ -444,7 +457,7 @@ class MarkerSpacingDialog(QDialog):
         super().done(result)
 
 class ApplyHomeOffsetDialog(QDialog):
-    def __init__(self, parent, result_path, baseline_path, arm, include_head, compare_summary=None):
+    def __init__(self, parent, result_path, baseline_path, include_head, compare_summary=None):
         super().__init__(parent)
         self.setWindowTitle(tr("dialogs.apply_home_offset.title"))
         self.resize(900, 600)
@@ -453,11 +466,8 @@ class ApplyHomeOffsetDialog(QDialog):
         self.parent_app = parent
         self.result_path = result_path
         self.baseline_path = baseline_path
-        self.arm = arm
         self.include_head = include_head
         self._drag_pos = None
-
-        self.current_apply_arm = parent.infer_home_offset_apply_arm(arm, result_path)
 
         if compare_summary is None:
             compare_summary = parent.format_home_offset_compare_summary(result_path, baseline_path)
@@ -504,7 +514,8 @@ class ApplyHomeOffsetDialog(QDialog):
 
         self.lbl_opt_locked = QLabel(tr("dialogs.apply_home_offset.opt_locked"))
         self.lbl_opt_locked.setWordWrap(True)
-        self.lbl_opt_locked.setStyleSheet("color: #ff9800; font-weight: bold; font-size: 13px;")
+        self.lbl_opt_locked.setStyleSheet("font-weight: bold; font-size: 13px;")
+        set_role(self.lbl_opt_locked, status="warning")
         self.lbl_opt_locked.setVisible(not self.opt_allowed)
         layout.addWidget(self.lbl_opt_locked)
 
@@ -572,12 +583,11 @@ class ApplyHomeOffsetDialog(QDialog):
             return
 
         self.set_buttons_enabled(False)
-        self.worker = Step2ApplyHomeOffsetWorker(
+        self.worker = Step3ApplyHomeOffsetWorker(
             self.parent_app,
             task_type,
             json_path=path,
             label=f"{state.capitalize()} {action_label}",
-            arm=self.arm,
             include_head=self.include_head
         )
         self.worker.log_signal.connect(self.parent_app.log_msg)
@@ -585,7 +595,6 @@ class ApplyHomeOffsetDialog(QDialog):
         def on_finished(success, error_msg, res):
             self.set_buttons_enabled(True)
             if success:
-                self.current_apply_arm = res.get("arm", self.arm)
                 show_info_dialog(self, tr("dialogs.apply_home_offset.preview_complete_title"), tr("dialogs.apply_home_offset.preview_complete_msg", state=state, target=success_target))
             else:
                 show_error_dialog(self, tr("dialogs.apply_home_offset.preview_error_title"), error_msg)
@@ -612,12 +621,11 @@ class ApplyHomeOffsetDialog(QDialog):
         self.parent_app.log_msg(f"[INFO] Moving robot to '{state.upper()}' Zero Pose before applying home offset...")
 
         # Step 1: Move to Zero Pose first
-        self.worker_move = Step2ApplyHomeOffsetWorker(
+        self.worker_move = Step3ApplyHomeOffsetWorker(
             self.parent_app,
             "move_zero",
             json_path=path,
             label=f"{state.capitalize()} Zero",
-            arm=self.arm,
             include_head=self.include_head
         )
         self.worker_move.log_signal.connect(self.parent_app.log_msg)
@@ -628,16 +636,12 @@ class ApplyHomeOffsetDialog(QDialog):
                 show_error_dialog(self, "Zero Pose Move Error", f"Failed to move to zero pose before applying: {error_msg}")
                 return
 
-            if "arm" in res:
-                self.current_apply_arm = res["arm"]
-
             self.parent_app.log_msg(f"[INFO] Arrived at '{state.upper()}' Zero Pose. Now resetting and applying home offset...")
 
             # Step 2: Apply Home Offset from the Zero Pose
-            self.worker_apply = Step2ApplyHomeOffsetWorker(
+            self.worker_apply = Step3ApplyHomeOffsetWorker(
                 self.parent_app,
                 "apply",
-                arm=self.current_apply_arm,
                 include_head=self.include_head,
                 json_path=self.result_path if state == "optimized" else None
             )
@@ -655,17 +659,16 @@ class ApplyHomeOffsetDialog(QDialog):
                         self.parent_app.log_msg("Current pose home offset apply complete.")
 
                     if app_res.get("success", False) or app_res.get("needs_reconnect", False):
-                        # Reset software joint offsets to 0.0 for the applied arm(s) since they are now physically absorbed
+                        # Reset software joint offsets to 0.0 since they are now physically absorbed
                         for arm in ["left", "right"]:
-                            if self.current_apply_arm == "both" or self.current_apply_arm == arm:
-                                self.parent_app.joint_offsets_store[arm]["joint3"] = 0.0
-                                self.parent_app.joint_offsets_store[arm]["joint5"] = 0.0
-                                self.parent_app.joint_offsets_store[arm]["joint6"] = 0.0
+                            self.parent_app.joint_offsets_store[arm]["joint3"] = 0.0
+                            self.parent_app.joint_offsets_store[arm]["joint5"] = 0.0
+                            self.parent_app.joint_offsets_store[arm]["joint6"] = 0.0
 
-                                self.parent_app.joint_offsets[arm]["wrist_pitch"] = 0.0
-                                self.parent_app.joint_offsets[arm]["wrist_roll"] = 0.0
-                                self.parent_app.joint_offsets[arm]["wrist_yaw2"] = 0.0
-                                self.parent_app.joint_offsets[arm]["elbow"] = 0.0
+                            self.parent_app.joint_offsets[arm]["wrist_pitch"] = 0.0
+                            self.parent_app.joint_offsets[arm]["wrist_roll"] = 0.0
+                            self.parent_app.joint_offsets[arm]["wrist_yaw2"] = 0.0
+                            self.parent_app.joint_offsets[arm]["elbow"] = 0.0
                         if self.include_head:
                             # Head offsets are physically absorbed by the applied home offset too.
                             self.parent_app.joint_offsets_store["head"] = {"pan": 0.0, "tilt": 0.0}
@@ -679,9 +682,9 @@ class ApplyHomeOffsetDialog(QDialog):
                             try:
                                 data = ResultStorage.load(self.baseline_path)
 
-                                if "right_arm_joint_offset_deg" in data and (self.current_apply_arm == "both" or self.current_apply_arm == "right"):
+                                if "right_arm_joint_offset_deg" in data:
                                     data["right_arm_joint_offset_deg"] = [0.0] * len(data["right_arm_joint_offset_deg"])
-                                if "left_arm_joint_offset_deg" in data and (self.current_apply_arm == "both" or self.current_apply_arm == "left"):
+                                if "left_arm_joint_offset_deg" in data:
                                     data["left_arm_joint_offset_deg"] = [0.0] * len(data["left_arm_joint_offset_deg"])
                                 if "head_joint_offset_deg" in data and data["head_joint_offset_deg"] is not None and self.include_head:
                                     data["head_joint_offset_deg"] = [0.0] * len(data["head_joint_offset_deg"])
@@ -771,7 +774,8 @@ class CheckCalibrationStateDialog(QDialog):
         layout.addLayout(grid)
 
         self.lbl_status = QLabel("Status: Ready")
-        self.lbl_status.setStyleSheet("color: #2979ff; font-weight: bold;")
+        self.lbl_status.setStyleSheet("font-weight: bold;")
+        set_role(self.lbl_status, tone="section")
         layout.addWidget(self.lbl_status)
 
         btn_layout = QHBoxLayout()
@@ -810,7 +814,7 @@ class CheckCalibrationStateDialog(QDialog):
             return
 
         self.lbl_status.setText("Status: Moving...")
-        self.lbl_status.setStyleSheet("color: #ff9800;")
+        set_role(self.lbl_status, status="warning")
         self._set_buttons_enabled(False)
 
         # threading.Thread 대신 QThread(CheckCalibrationStateWorker) 사용
@@ -833,11 +837,11 @@ class CheckCalibrationStateDialog(QDialog):
                 self.check_state_moved = True
                 self.parent_app.log_msg("[Check State] Symmetrical move completed successfully.")
                 self.lbl_status.setText("Status: Move OK")
-                self.lbl_status.setStyleSheet("color: #00e676;")
+                set_role(self.lbl_status, status="success")
             else:
                 self.parent_app.log_msg(f"[Check State Error] {error_msg}")
                 self.lbl_status.setText("Status: Error")
-                self.lbl_status.setStyleSheet("color: #ff1744;")
+                set_role(self.lbl_status, status="error")
 
         worker.finished_signal.connect(on_move_finished)
         self._worker = worker
@@ -860,7 +864,7 @@ class CheckCalibrationStateDialog(QDialog):
             return
 
         self.lbl_status.setText("Status: Drawing...")
-        self.lbl_status.setStyleSheet("color: #ff9800;")
+        set_role(self.lbl_status, status="warning")
         self._set_buttons_enabled(False)
 
         # threading.Thread 대신 QThread(CheckCalibrationStateWorker) 사용
@@ -881,11 +885,11 @@ class CheckCalibrationStateDialog(QDialog):
             if success:
                 self.parent_app.log_msg("[Draw Square] Square drawing sequence completed successfully.")
                 self.lbl_status.setText("Status: Draw OK")
-                self.lbl_status.setStyleSheet("color: #00e676;")
+                set_role(self.lbl_status, status="success")
             else:
                 self.parent_app.log_msg(f"[Draw Square Error] {error_msg}")
                 self.lbl_status.setText("Status: Draw Error")
-                self.lbl_status.setStyleSheet("color: #ff1744;")
+                set_role(self.lbl_status, status="error")
 
         worker.finished_signal.connect(on_draw_finished)
         self._worker = worker
@@ -894,13 +898,13 @@ class CheckCalibrationStateDialog(QDialog):
 # --- Common Worker Threads ---
 
 
-Step1_5ReadyWorker = HeadCamReadyWorker
+Step2ReadyWorker = HeadCamReadyWorker
 
 
-Step1_5HeadSweepWorker = HeadCamSweepWorker
+Step2HeadSweepWorker = HeadCamSweepWorker
 
 
-# Step2ApplyHomeOffsetWorker는 통합 HomeOffsetActionWorker 클래스로 연결
+# Step3ApplyHomeOffsetWorker는 통합 HomeOffsetActionWorker 클래스로 연결
 
 
 # --- Specialized Calibration Workers ---
@@ -913,11 +917,11 @@ class UnifiedCalibrationApp(QWidget):
     marker_problem_signal = Signal(str, object, object)
     marker_spacing_signal = Signal(float, float, object)
 
-    # Tab layout (2026-09-30): Wizard / Camera (intrinsics, brightness) / Advanced (Step 1, Step 2).
+    # Tab layout (2026-09-30): Wizard / Camera (intrinsics, brightness) / Advanced (Step 1, Step 2, Step 3).
     # Code checks tabs by these names, never by a bare index.
     TAB_WIZARD, TAB_CAMERA, TAB_ADVANCED = 0, 1, 2
     CAMERA_SUB_INTRINSICS, CAMERA_SUB_EXPOSURE = 0, 1
-    ADV_SUB_STEP1, ADV_SUB_STEP2 = 0, 1
+    ADV_SUB_STEP1, ADV_SUB_STEP2, ADV_SUB_STEP3 = 0, 1, 2
 
     def is_camera_tab_active(self):
         return hasattr(self, 'left_tabs') and self.left_tabs.currentIndex() == self.TAB_CAMERA
@@ -925,14 +929,6 @@ class UnifiedCalibrationApp(QWidget):
     def is_intrinsics_subtab_active(self):
         return (self.is_camera_tab_active() and hasattr(self, 'camera_tabs')
                 and self.camera_tabs.currentIndex() == self.CAMERA_SUB_INTRINSICS)
-
-    def is_step2_view_active(self):
-        return (hasattr(self, 'left_tabs') and self.left_tabs.currentIndex() == self.TAB_ADVANCED
-                and hasattr(self, 'advanced_tabs') and self.advanced_tabs.currentIndex() == self.ADV_SUB_STEP2)
-
-    @property
-    def is_ko_ui(self) -> bool:
-        return LanguageManager.instance().is_korean
 
     def _sync_core_state(self):
         """Read UI choices before the worker starts; workers never read widgets."""
@@ -975,9 +971,9 @@ class UnifiedCalibrationApp(QWidget):
                 self.update_head_pose_status()
             head = step.completed.get("head_camera")
             if head and not head.get("skipped"):
-                self._update_step1_5_tables(head)
+                self._update_step2_tables(head)
             if step.name == "full":
-                for name in ("step1", "step1_5", "step2"):
+                for name in ("step1", "step2", "step3"):
                     child = step.completed.get(name, step.partial.get(name))
                     if child is not None:
                         display_step(child)
@@ -1060,7 +1056,7 @@ class UnifiedCalibrationApp(QWidget):
         except Exception as error:
             self.log_msg(f"[WARN] Marker monitor: {error}")
 
-    def __init__(self, core=None, robot=None, arm_side="right", ui_only=False):
+    def __init__(self, core=None, robot=None, ui_only=False):
         super().__init__()
         # The UI-only mode is for trying the screens without hardware; its log is not a run record.
         self.save_gui_log = not ui_only
@@ -1081,7 +1077,6 @@ class UnifiedCalibrationApp(QWidget):
         self.core_bridge.marker_monitor.connect(self._on_marker_monitor)
         self.last_sequence_result = None
         self.robot = self.core.robot
-        self.arm_side = arm_side
         self.ui_only = ui_only
 
         # Core Calibrator Instances
@@ -1098,15 +1093,11 @@ class UnifiedCalibrationApp(QWidget):
         self.monitor_enabled = False
         self.captured_images = []
         self.current_guide_idx = 0
+        self.intrinsics_hint = None     # last board-size check against the current guide box
+        self._intrinsics_hint_at = 0.0
         self.intrinsics_busy = False
         self._intrinsics_button_states = {}
-        self.output_yaml = CONFIG_PATHS["camera_intrinsics"]
 
-        # Saved Calibration Results
-        self.marker_data_4 = None
-        self.marker_data_5 = None
-        self.marker_data_6 = None
-        self.joint_sweep_data = None
         self.generated_plots = []
         self.current_plot_idx = -1
 
@@ -1115,12 +1106,9 @@ class UnifiedCalibrationApp(QWidget):
             "left": {"wrist_pitch": 0.0, "wrist_roll": 0.0, "wrist_yaw2": 0.0, "elbow": 0.0},
             "right": {"wrist_pitch": 0.0, "wrist_roll": 0.0, "wrist_yaw2": 0.0, "elbow": 0.0}
         }
-        self.wrist_roll_calibrated = {"right": False, "left": False}
-        self.ready_done_joint = False
-        self.ready_done_marker = False
         self.load_offsets_from_yaml()
 
-        # Step 2 calibration state
+        # Step 3 calibration state
         self.apply_joint_offset_flag = True
         self.include_head_motion = True
         self.shared_arm_q_list = []
@@ -1170,8 +1158,6 @@ class UnifiedCalibrationApp(QWidget):
         else:
             self.sim_q_full = np.zeros(30)
 
-        self.recommended_joint_offset = None
-
         self.marker_calibrator.joint_offsets = self.joint_offsets
         self.joint_calibrator.joint_offsets = self.joint_offsets
         if self.robot:
@@ -1198,6 +1184,12 @@ class UnifiedCalibrationApp(QWidget):
         self.temp_timer.start(5000)
 
         self.init_ui()
+        old_files = old_version_problems()
+        for line in old_files:
+            self.log_msg(f"[ERROR] {line}")
+        if old_files and not self.ui_only:
+            QMessageBox.critical(self, tr("dialogs.old_file_version.title"),
+                                 tr("dialogs.old_file_version.text") + "\n\n" + "\n\n".join(old_files))
         self.load_bracket_design_values()
         self.update_applied_offset_label()
 
@@ -1231,22 +1223,6 @@ class UnifiedCalibrationApp(QWidget):
                 tr("dialogs.camera_extrinsics_missing.informative_text").format(connected_model=connected_model)
             )
 
-        if getattr(observer, 'intrinsics_missing', False):
-            QMessageBox.critical(
-                self,
-                tr("dialogs.camera_intrinsics_missing.title"),
-                tr("dialogs.camera_intrinsics_missing.text").format(
-                    connected_model=connected_model, store=connected_model.lower()) + "\n\n" +
-                tr("dialogs.camera_intrinsics_missing.informative_text")
-            )
-        elif getattr(observer, 'intrinsics_mismatch', False):
-            calib_device = getattr(observer, 'calib_device_name', '')
-            QMessageBox.warning(
-                self,
-                tr("dialogs.camera_intrinsics_warning.title"),
-                tr("dialogs.camera_intrinsics_warning.text").format(connected_model=connected_model, calib_device=calib_device) + "\n\n" +
-                tr("dialogs.camera_intrinsics_warning.informative_text")
-            )
 
     def init_camera_exposure_state(self):
         # Load exposure config from setting.yaml with fallback to defaults
@@ -1440,43 +1416,57 @@ class UnifiedCalibrationApp(QWidget):
         self.refresh_measured_exposure()
         self.log_msg("[Camera] Exposure changes cancelled. Restored previous setting.")
 
-    def save_camera_exposure(self):
-        self.saved_camera_auto_exposure = self.applied_camera_auto_exposure
-        self.saved_camera_exposure_value = self.applied_camera_exposure_value
-        self.log_msg(f"[SUCCESS] Confirmed and saved exposure for calibration: auto={self.saved_camera_auto_exposure}, exposure={self.saved_camera_exposure_value}")
-
     def reconnect_camera(self, show_dialog=True):
-        # The connect blocks this thread; clicks made meanwhile used to queue up and each ran another
+        # Clicks made while the camera opens are held back and arrive when it ends; each used to run another
         # reconnect. Ignore them: the button stays disabled until the queued clicks have been delivered.
         if getattr(self, "camera_reconnecting", False):
             return
         self.camera_reconnecting = True
         button = getattr(self, "btn_reconnect_cam", None)
         if button is not None:
-            button.setEnabled(False)
+            set_button_busy(button, True)
             button.setText(tr("common.reconnecting_camera"))
             QApplication.processEvents()
         self.log_msg("[INFO] Reconnecting RealSense camera...")
         error = None
         try:
-            self.core.connect_camera()
+            self.core.release_camera()
+            self.core.attach_camera(call_off_ui_thread(self.core.open_camera_engine))
             self.init_camera_exposure_state()
             self.refresh_camera_tab_info()
             self.sync_marker_monitor()
-            self.log_msg("[SUCCESS] RealSense Camera connected and streaming successfully!")
+            # A camera that does not open leaves a simulated observer behind instead of raising.
+            error = getattr(self.core.observer, "camera_error", None)
+            if error is None:
+                self.log_msg("[SUCCESS] RealSense Camera connected and streaming successfully!")
+            else:
+                self.log_msg(f"[ERROR] Failed to connect RealSense camera: {error}")
+            # The camera is no longer opened at start (2026-11-24), so its config gaps are reported here.
+            self.warn_camera_config_gaps()
         except Exception as e:
             error = e
             self.log_msg(f"[ERROR] Failed to connect RealSense camera: {e}")
         finally:
             QApplication.processEvents()
             if button is not None:
+                set_button_busy(button, False)
                 button.setText(tr("common.reconnect_camera"))
                 button.setEnabled(True)
             self.camera_reconnecting = False
         if show_dialog and error is None:
             QMessageBox.information(self, tr("common.camera_connected_title"), tr("common.camera_connected_msg"))
         elif show_dialog:
-            QMessageBox.warning(self, tr("common.camera_failed_title"), tr("common.camera_failed_msg", error=error))
+            self.show_camera_failed(tr("common.camera_failed_msg", error=error))
+
+    def show_camera_failed(self, text, parent=None):
+        parent = parent or self
+        if not self.core.camera_rule_missing():
+            QMessageBox.warning(parent, tr("common.camera_failed_title"), text)
+            return
+        box = QMessageBox(QMessageBox.Warning, tr("common.camera_failed_title"),
+                          text + "\n\n" + tr("common.camera_rule_missing"), QMessageBox.Ok, parent)
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)   # the commands are there to be copied
+        box.exec()
 
     def load_offsets_from_yaml(self):
         self.joint_offsets_store = {
@@ -1577,44 +1567,6 @@ class UnifiedCalibrationApp(QWidget):
             self.update_applied_offset_label()
             self.log_msg(f"[MANUAL OVERRIDE] Staged {arm.upper()} Arm {joint_label} offset manually to {new_val:.4f}°. (Not saved to disk yet. Click APPLY OFFSET to save)")
 
-    def update_joint_modes(self):
-        if not hasattr(self, 'joint_mode_sel'):
-            return
-        is_v13 = self.get_robot_version() == "1.3"
-        self.joint_mode_sel.blockSignals(True)
-        self.joint_mode_sel.clear()
-        if is_v13:
-            self.joint_mode_sel.addItems(UI_DROPDOWNS["joint_modes_v13"])
-        else:
-            self.joint_mode_sel.addItems(UI_DROPDOWNS["joint_modes_v12"])
-        self.joint_mode_sel.blockSignals(False)
-
-
-    def get_selected_joint_mode(self):
-        if not hasattr(self, 'joint_mode_sel'):
-            return "wrist_pitch"
-        mode_str = self.joint_mode_sel.currentText()
-        if "wrist_pitch_v13" in mode_str:
-            return "wrist_pitch_v13"
-        elif "wrist_roll_v13" in mode_str:
-            return "wrist_roll_v13"
-        elif "wrist_yaw2" in mode_str:
-            return "wrist_yaw2"
-        elif "wrist_pitch" in mode_str:
-            return "wrist_pitch"
-        else:
-            return "elbow"
-
-    def get_offset_key_for_mode(self, mode):
-        if mode == "wrist_pitch_v13":
-            return "wrist_pitch"
-        elif mode == "wrist_roll_v13":
-            return "wrist_roll"
-        elif mode == "wrist_yaw2":
-            return "wrist_yaw2"
-        else:
-            return mode
-
     def init_ui(self):
         # Instantiate the dialog first
         self.plot_dialog = PlotViewerDialog(self)
@@ -1654,7 +1606,7 @@ class UnifiedCalibrationApp(QWidget):
         is_sim_or_ui = self.ui_only or getattr(self.core.observer, 'sim', False)
         default_ip = "127.0.0.1:50051" if is_sim_or_ui else "192.168.30.1:50051"
         self.ip_input = QLineEdit(default_ip)
-        self.ip_input.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
+        self.ip_input.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
         ip_row.addWidget(self.ip_input)
         conn_head_layout.addLayout(ip_row)
 
@@ -1672,7 +1624,8 @@ class UnifiedCalibrationApp(QWidget):
 
         connect_head_row = QHBoxLayout()
         self.btn_connect = QPushButton("CONNECT")
-        self.btn_connect.setStyleSheet("background-color: #2b5278; color: #ffffff; font-weight: bold; padding: 4px 8px; font-size: 11px; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_connect.setStyleSheet("font-weight: bold; padding: 4px 8px; font-size: 11px; border-radius: 4px;")
+        set_role(self.btn_connect, variant="move")
         self.btn_connect.clicked.connect(self.connect_robot)
         self.btn_connect.setFixedHeight(28)
         connect_head_row.addWidget(self.btn_connect)
@@ -1680,7 +1633,7 @@ class UnifiedCalibrationApp(QWidget):
         # Head checkbox — controls whether head servos are enabled on connect
         self.chk_servo_head = QCheckBox("Head")
         self.chk_servo_head.setChecked(True)
-        self.chk_servo_head.setStyleSheet("color: #b0bec5;")
+        self.chk_servo_head.setStyleSheet(f"color: {color('text.secondary')};")
         self.chk_servo_head.toggled.connect(self.on_head_checkbox_changed)
         connect_head_row.addWidget(self.chk_servo_head)
         conn_head_layout.addLayout(connect_head_row)
@@ -1691,103 +1644,44 @@ class UnifiedCalibrationApp(QWidget):
         workflow_box = QGroupBox("Calibration Workflows")
         workflow_layout = QVBoxLayout()
 
-        # Target Arm Selection
-        self.arm_sel = QComboBox()
-        self.arm_sel.addItems(UI_DROPDOWNS["arm_sides"])
-        idx = 1 if self.arm_side == "left" else 0
-        self.arm_sel.setCurrentIndex(idx)
-        self.arm_sel.currentTextChanged.connect(self.on_arm_side_changed)
-
-        self.joint_arm_sel = self.arm_sel
-        self.marker_arm_sel = self.arm_sel
-
-        arm_side_layout = QHBoxLayout()
-        arm_side_layout.addWidget(QLabel("Active Arm Side:"))
-        arm_side_layout.addWidget(self.arm_sel)
-        workflow_layout.addLayout(arm_side_layout)
-
         debug_row = QHBoxLayout()
-        self.chk_save_debug = QCheckBox("Save Debug Data")
+        self.chk_save_debug = ToggleSwitch("Save Debug Data")
         self.chk_save_debug.setChecked(True)
         debug_row.addWidget(self.chk_save_debug)
         workflow_layout.addLayout(debug_row)
 
         self.btn_stop_motion = QPushButton("STOP MOTION")
-        self.btn_stop_motion.setStyleSheet("background-color: #c0392b; color: #ffffff; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_stop_motion.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_stop_motion, variant="danger")
         self.btn_stop_motion.clicked.connect(self.stop_motion)
         self.btn_stop_motion.setFixedHeight(26)
         workflow_layout.addWidget(self.btn_stop_motion)
 
         self.workflow_tabs = QTabWidget()
 
-        # Sub-tab 1: Joint Calibration
-        joint_subtab = QWidget()
-        joint_sublayout = QVBoxLayout()
-
-        self.joint_mode_sel = QComboBox()
-        self.update_joint_modes()
-        self.joint_mode_sel.currentIndexChanged.connect(self.update_applied_offset_label)
-
-        self.btn_joint_ready = QPushButton("MOVE TO READY")
-        self.btn_joint_ready.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_joint_ready.clicked.connect(self.move_to_ready_pose_joint)
-
-        self.btn_joint_start = QPushButton("START SWEEP")
-        self.btn_joint_start.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_joint_start.clicked.connect(self.start_calibration_joint)
-
-        joint_sublayout.addWidget(QLabel("Joint Sweeps for Polarities & Kinematics:"))
-        joint_sublayout.addWidget(self.joint_mode_sel)
-        joint_sublayout.addWidget(self.btn_joint_ready)
-        joint_sublayout.addWidget(self.btn_joint_start)
-        joint_subtab.setLayout(joint_sublayout)
-
-        # Sub-tab 2: Marker Bracket Calibration
-        marker_subtab = QWidget()
-        marker_sublayout = QVBoxLayout()
-
-        self.lbl_marker_axis = QLabel("Marker Bracket Alignment Sweeps:")
-        self.lbl_marker_axis.hide()
-        self.marker_axis_sel = QComboBox()
-        self.marker_axis_sel.addItems(UI_DROPDOWNS["marker_axes"])
-        self.marker_axis_sel.hide()
-
-        self.tolerance_input = QLineEdit("0.5")
-
-        self.btn_marker_ready = QPushButton("MOVE TO READY")
-        self.btn_marker_ready.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_marker_ready.clicked.connect(self.move_to_ready_pose_marker)
-
-        self.btn_marker_start = QPushButton("START SWEEP")
-        self.btn_marker_start.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_marker_start.clicked.connect(self.start_calibration_marker)
-
-        self.btn_marker_result = QPushButton("UNIFIED RESULT")
-        self.btn_marker_result.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_marker_result.clicked.connect(self.show_unified_result_marker)
-
-        marker_sublayout.addWidget(self.lbl_marker_axis)
-        marker_sublayout.addWidget(self.marker_axis_sel)
-        marker_sublayout.addWidget(self.btn_marker_ready)
-        marker_sublayout.addWidget(self.btn_marker_start)
-        marker_subtab.setLayout(marker_sublayout)
+        # Ready poses and sweeps per arm/joint, results only shown (user, 2026-12-02).
+        self.perf_check_panel = PerformanceCheckPanel()
+        self.perf_check_panel.run_requested.connect(self.start_performance_check)
 
         # Sub-tab 3: Full Auto Calibration
         full_auto_subtab = QWidget()
         full_auto_sublayout = QVBoxLayout()
 
         self.btn_full_auto_ready = QPushButton("MOVE TO READY")
-        self.btn_full_auto_ready.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_full_auto_ready.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_full_auto_ready, variant="move")
         self.btn_full_auto_ready.clicked.connect(self.move_to_ready_full_auto)
 
         self.btn_full_auto_start = QPushButton("START FULL AUTO")
-        self.btn_full_auto_start.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_full_auto_start.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_full_auto_start, variant="run")
         self.btn_full_auto_start.clicked.connect(self.start_full_auto)
         self.btn_step1_auto = QPushButton("STEP 1 AUTO")
         self.btn_step1_auto.clicked.connect(lambda: self.start_full_auto(step1_only=True))
 
         self.btn_full_auto_apply = QPushButton("APPLY FULL AUTO RESULTS")
-        self.btn_full_auto_apply.setStyleSheet("background-color: #d35400; color: #ffffff; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_full_auto_apply.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_full_auto_apply, variant="apply")
         self.btn_full_auto_apply.clicked.connect(self.apply_full_auto_results)
         self.btn_full_auto_apply.setEnabled(False) # Enabled after full auto finishes
 
@@ -1799,62 +1693,63 @@ class UnifiedCalibrationApp(QWidget):
         full_auto_sublayout.addStretch()
         full_auto_subtab.setLayout(full_auto_sublayout)
 
-        # Sub-tab 4: Head & Camera Extrinsics Calibration
-        head_cam_subtab = QWidget()
+        # Head & camera extrinsics box; it has its own Advanced sub-tab (user, 2026-12-04).
+        head_cam_box = QGroupBox("Head & Camera Calibration")
         head_cam_sublayout = QVBoxLayout()
         head_cam_sublayout.setSpacing(6)
+        self._head_cam_layout = head_cam_sublayout
 
         pan_row = QHBoxLayout()
         pan_row.addWidget(QLabel("Pan Range (±deg):"))
-        self.step1_5_pan_range = QLineEdit("10.0")
-        self.step1_5_pan_range.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
-        pan_row.addWidget(self.step1_5_pan_range)
+        self.step2_pan_range = QLineEdit("10.0")
+        self.step2_pan_range.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
+        pan_row.addWidget(self.step2_pan_range)
         head_cam_sublayout.addLayout(pan_row)
 
         tilt_row = QHBoxLayout()
         tilt_row.addWidget(QLabel("Tilt Range (±deg):"))
-        self.step1_5_tilt_range = QLineEdit("10.0")
-        self.step1_5_tilt_range.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
-        tilt_row.addWidget(self.step1_5_tilt_range)
+        self.step2_tilt_range = QLineEdit("10.0")
+        self.step2_tilt_range.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
+        tilt_row.addWidget(self.step2_tilt_range)
         head_cam_sublayout.addLayout(tilt_row)
 
         steps_row = QHBoxLayout()
         steps_row.addWidget(QLabel("Sweep Steps:"))
-        self.step1_5_num_steps = QLineEdit("11")
-        self.step1_5_num_steps.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
-        steps_row.addWidget(self.step1_5_num_steps)
+        self.step2_num_steps = QLineEdit("11")
+        self.step2_num_steps.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
+        steps_row.addWidget(self.step2_num_steps)
         head_cam_sublayout.addLayout(steps_row)
 
-        self.btn_step1_5_ready = QPushButton("1) MOVE TO READY")
-        self.btn_step1_5_ready.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step1_5_ready.setFixedHeight(28)
-        self.btn_step1_5_ready.clicked.connect(self.move_to_ready_pose_step1_5)
-        head_cam_sublayout.addWidget(self.btn_step1_5_ready)
+        self.btn_step2_ready = QPushButton("1) MOVE TO READY")
+        self.btn_step2_ready.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step2_ready, variant="move")
+        self.btn_step2_ready.setFixedHeight(28)
+        self.btn_step2_ready.clicked.connect(self.move_to_ready_pose_step2)
+        head_cam_sublayout.addWidget(self.btn_step2_ready)
 
-        self.btn_step1_5_start = QPushButton("2) START HEAD SWEEP")
-        self.btn_step1_5_start.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step1_5_start.setFixedHeight(28)
-        self.btn_step1_5_start.clicked.connect(self.start_calibration_step1_5)
-        head_cam_sublayout.addWidget(self.btn_step1_5_start)
+        self.btn_step2_start = QPushButton("2) START HEAD SWEEP")
+        self.btn_step2_start.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step2_start, variant="run")
+        self.btn_step2_start.setFixedHeight(28)
+        self.btn_step2_start.clicked.connect(self.start_calibration_step2)
+        head_cam_sublayout.addWidget(self.btn_step2_start)
 
-        self.btn_step1_5_apply = QPushButton("3) APPLY RESULTS")
-        self.btn_step1_5_apply.setStyleSheet("background-color: #d35400; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step1_5_apply.setFixedHeight(28)
-        self.btn_step1_5_apply.setEnabled(False)
-        self.btn_step1_5_apply.clicked.connect(self.apply_results_step1_5)
-        head_cam_sublayout.addWidget(self.btn_step1_5_apply)
+        self.btn_step2_apply = QPushButton("3) APPLY RESULTS")
+        self.btn_step2_apply.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step2_apply, variant="apply")
+        self.btn_step2_apply.setFixedHeight(28)
+        self.btn_step2_apply.setEnabled(False)
+        self.btn_step2_apply.clicked.connect(self.apply_results_step2)
+        head_cam_sublayout.addWidget(self.btn_step2_apply)
 
         head_cam_sublayout.addStretch()
-        head_cam_subtab.setLayout(head_cam_sublayout)
+        head_cam_box.setLayout(head_cam_sublayout)
 
-        # Add workflow subtabs in order of: Full Auto, Joint Calib, Marker Calib, Head & Cam
         self.workflow_tabs.addTab(full_auto_subtab, "Auto")
-        self.workflow_tabs.addTab(joint_subtab, "Joint")
-        self.workflow_tabs.addTab(marker_subtab, "Marker")
-        self.workflow_tabs.addTab(head_cam_subtab, "Head & Cam")
-        self.workflow_tabs.currentChanged.connect(self._on_workflow_tab_changed)
+        self.workflow_tabs.addTab(self.perf_check_panel, tr("main_tabs.tab_perf_check"))
 
         workflow_layout.addWidget(self.workflow_tabs)
+        self._workflow_layout = workflow_layout
         workflow_box.setLayout(workflow_layout)
 
         # Store shared boxes as instance attributes for reparenting
@@ -1879,27 +1774,29 @@ class UnifiedCalibrationApp(QWidget):
 
         desc_label = QLabel("Reset joint offsets to zero to restore factory alignment:")
         desc_label.setWordWrap(True)
-        desc_label.setStyleSheet("color: #b0bec5; font-size: 11px;")
+        desc_label.setStyleSheet(f"color: {color('text.secondary')}; font-size: 11px;")
         home_offset_layout.addWidget(desc_label)
 
         btn_row = QHBoxLayout()
         self.btn_home_reset = QPushButton("Home Offset Reset")
-        self.btn_home_reset.setStyleSheet("background-color: #c0392b; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_home_reset.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_home_reset, variant="danger")
         self.btn_home_reset.clicked.connect(lambda: self.home_offset_reset(confirm_dialog=True))
         self.btn_home_reset.setFixedHeight(28)
         btn_row.addWidget(self.btn_home_reset)
 
-        self.btn_step2_zero_pose = QPushButton("Zero Pose")
-        self.btn_step2_zero_pose.setStyleSheet("background-color: #34495e; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step2_zero_pose.setFixedHeight(28)
-        self.btn_step2_zero_pose.clicked.connect(self.step2_zero_pose_check)
-        btn_row.addWidget(self.btn_step2_zero_pose)
+        self.btn_step3_zero_pose = QPushButton("Zero Pose")
+        self.btn_step3_zero_pose.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step3_zero_pose, variant="move")
+        self.btn_step3_zero_pose.setFixedHeight(28)
+        self.btn_step3_zero_pose.clicked.connect(self.step3_zero_pose_check)
+        btn_row.addWidget(self.btn_step3_zero_pose)
 
         home_offset_layout.addLayout(btn_row)
 
         hint_label = QLabel("Tip: Double-click any cell in the table below to manually stage individual offsets.")
         hint_label.setWordWrap(True)
-        hint_label.setStyleSheet("color: #9e9e9e; font-size: 11px;")
+        hint_label.setStyleSheet(f"color: {color('text.muted')}; font-size: 11px;")
         home_offset_layout.addWidget(hint_label)
 
         home_offset_box.setLayout(home_offset_layout)
@@ -1914,7 +1811,9 @@ class UnifiedCalibrationApp(QWidget):
         self.tbl_offset_monitor = QTableWidget(2, 3)
         self.tbl_offset_monitor.setHorizontalHeaderLabels(["Joint 6 (Roll/Yaw 2)", "Joint 5 (Wrist Pitch)", "Joint 3 (Elbow)"])
         self.tbl_offset_monitor.setVerticalHeaderLabels(["Right Arm", "Left Arm"])
-        self.tbl_offset_monitor.setFixedHeight(110)
+        # 110 -> 100 (2026-12-03): header + two rows need 92 px; the 10 px let the Advanced tab fit a
+        # 1280x720 screen at the smallest UI factor without scrolling.
+        self.tbl_offset_monitor.setFixedHeight(100)
         self.tbl_offset_monitor.setEditTriggers(QTableWidget.NoEditTriggers)
         self.tbl_offset_monitor.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.tbl_offset_monitor.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -1926,7 +1825,8 @@ class UnifiedCalibrationApp(QWidget):
         bracket_layout.setSpacing(4)
         bracket_layout.setContentsMargins(6, 6, 6, 6)
 
-        input_style = "background-color: #1c1c1c; color: #ffffff; border: 1px solid #333333; border-radius: 3px; padding: 2px;"
+        input_style = (f"background-color: {color('surface.input')}; color: {color('text.strong')}; "
+                       f"border: 1px solid {color('surface.border')}; border-radius: 3px; padding: 2px;")
 
         grid = QGridLayout()
         grid.setSpacing(6)
@@ -1993,10 +1893,13 @@ class UnifiedCalibrationApp(QWidget):
         bracket_layout.addLayout(grid)
 
         self.btn_apply_bracket = QPushButton("APPLY BRACKETS")
-        self.btn_apply_bracket.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; font-size: 11px; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_apply_bracket.setStyleSheet("font-weight: bold; font-size: 11px; border-radius: 4px;")
+        set_role(self.btn_apply_bracket, variant="move")
         self.btn_apply_bracket.setFixedHeight(24)
         self.btn_apply_bracket.clicked.connect(self.apply_bracket_design_values)
         bracket_layout.addWidget(self.btn_apply_bracket)
+        # Without this the header labels (the only rows that can grow) took all spare height on tall screens.
+        bracket_layout.addStretch()
 
         bracket_box.setLayout(bracket_layout)
 
@@ -2005,12 +1908,14 @@ class UnifiedCalibrationApp(QWidget):
         btn_joint_layout.setSpacing(6)
 
         self.btn_joint_apply = QPushButton("APPLY OFFSET")
-        self.btn_joint_apply.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; font-size: 11px; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_joint_apply.setStyleSheet("font-weight: bold; font-size: 11px; border-radius: 4px;")
+        set_role(self.btn_joint_apply, variant="apply")
         self.btn_joint_apply.clicked.connect(self.apply_joint_offset)
         self.btn_joint_apply.setFixedHeight(24)
 
         self.btn_joint_clear = QPushButton("CLEAR OFFSET")
-        self.btn_joint_clear.setStyleSheet("background-color: #34495e; color: white; font-weight: bold; font-size: 11px; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_joint_clear.setStyleSheet("font-weight: bold; font-size: 11px; border-radius: 4px;")
+        set_role(self.btn_joint_clear, variant="neutral")
         self.btn_joint_clear.clicked.connect(self.clear_joint_offset)
         self.btn_joint_clear.setFixedHeight(24)
 
@@ -2027,68 +1932,69 @@ class UnifiedCalibrationApp(QWidget):
         dash_am_layout.addLayout(btn_joint_layout)
         dash_page_arm_marker.setLayout(dash_am_layout)
 
-        # Page 1: Head & Camera Parameter Status View
-        dash_page_head_cam = QWidget()
+        head_dash_box = QGroupBox("Head & Camera Status")
         dash_hc_layout = QVBoxLayout()
-        dash_hc_layout.setContentsMargins(0, 0, 0, 0)
+        dash_hc_layout.setContentsMargins(8, 4, 8, 4)
         dash_hc_layout.setSpacing(6)
 
         lbl_head_tbl = QLabel("Head Joint Offsets:")
-        lbl_head_tbl.setStyleSheet("font-weight: bold; color: #2979ff;")
+        lbl_head_tbl.setStyleSheet("font-weight: bold;")
+        set_role(lbl_head_tbl, tone="section")
         dash_hc_layout.addWidget(lbl_head_tbl)
 
-        self.tbl_step1_5_head_monitor = QTableWidget(2, 2)
-        self.tbl_step1_5_head_monitor.setHorizontalHeaderLabels(["Nominal / Current", "Calibrated Offset"])
-        self.tbl_step1_5_head_monitor.setVerticalHeaderLabels(["Head Pan (Joint 0)", "Head Tilt (Joint 1)"])
-        self.tbl_step1_5_head_monitor.setFixedHeight(85)
-        self.tbl_step1_5_head_monitor.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.tbl_step1_5_head_monitor.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.tbl_step1_5_head_monitor.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        dash_hc_layout.addWidget(self.tbl_step1_5_head_monitor)
+        self.tbl_step2_head_monitor = QTableWidget(2, 2)
+        self.tbl_step2_head_monitor.setHorizontalHeaderLabels(["Nominal / Current", "Calibrated Offset"])
+        self.tbl_step2_head_monitor.setVerticalHeaderLabels(["Head Pan (Joint 0)", "Head Tilt (Joint 1)"])
+        self.tbl_step2_head_monitor.setFixedHeight(85)
+        self.tbl_step2_head_monitor.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_step2_head_monitor.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_step2_head_monitor.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        dash_hc_layout.addWidget(self.tbl_step2_head_monitor)
 
         lbl_cam_tbl = QLabel("Camera Extrinsic Parameters (Mount to Cam):")
-        lbl_cam_tbl.setStyleSheet("font-weight: bold; color: #00e676;")
+        lbl_cam_tbl.setStyleSheet("font-weight: bold;")
+        set_role(lbl_cam_tbl, status="success")
         dash_hc_layout.addWidget(lbl_cam_tbl)
 
-        self.tbl_step1_5_cam_monitor = QTableWidget(6, 2)
-        self.tbl_step1_5_cam_monitor.setHorizontalHeaderLabels(["Nominal CAD", "Calibrated Value"])
-        self.tbl_step1_5_cam_monitor.setVerticalHeaderLabels(["Roll (°)", "Pitch (°)", "Yaw (°)", "X (mm)", "Y (mm)", "Z (mm)"])
-        self.tbl_step1_5_cam_monitor.setFixedHeight(180)
-        self.tbl_step1_5_cam_monitor.setEditTriggers(QTableWidget.NoEditTriggers)
-        self.tbl_step1_5_cam_monitor.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.tbl_step1_5_cam_monitor.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        dash_hc_layout.addWidget(self.tbl_step1_5_cam_monitor)
+        self.tbl_step2_cam_monitor = QTableWidget(6, 2)
+        self.tbl_step2_cam_monitor.setHorizontalHeaderLabels(["Nominal CAD", "Calibrated Value"])
+        self.tbl_step2_cam_monitor.setVerticalHeaderLabels(["Roll (°)", "Pitch (°)", "Yaw (°)", "X (mm)", "Y (mm)", "Z (mm)"])
+        self.tbl_step2_cam_monitor.setFixedHeight(180)
+        self.tbl_step2_cam_monitor.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.tbl_step2_cam_monitor.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.tbl_step2_cam_monitor.verticalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        dash_hc_layout.addWidget(self.tbl_step2_cam_monitor)
 
-        step1_5_diag_box = QGroupBox("Fit Quality Diagnostics")
-        step1_5_diag_box.setStyleSheet("QGroupBox { border: 1px solid #333333; border-radius: 4px; } QGroupBox::title { color: #b0bec5; font-size: 11px; }")
+        step2_diag_box = QGroupBox("Fit Quality Diagnostics")
+        step2_diag_box.setStyleSheet(f"QGroupBox {{ border: 1px solid {color('surface.border')}; border-radius: 4px; }} "
+                                       f"QGroupBox::title {{ color: {color('text.secondary')}; font-size: 11px; }}")
         diag_layout = QGridLayout()
         diag_layout.setSpacing(4)
         diag_layout.addWidget(QLabel("Tilt Plane RMSE:"), 0, 0)
-        self.lbl_step1_5_rmse_tilt = QLabel("-")
-        self.lbl_step1_5_rmse_tilt.setStyleSheet("color: #00e5ff; font-weight: bold;")
-        diag_layout.addWidget(self.lbl_step1_5_rmse_tilt, 0, 1)
+        self.lbl_step2_rmse_tilt = QLabel("-")
+        self.lbl_step2_rmse_tilt.setStyleSheet("font-weight: bold;")
+        set_role(self.lbl_step2_rmse_tilt, tone="value")
+        diag_layout.addWidget(self.lbl_step2_rmse_tilt, 0, 1)
 
         diag_layout.addWidget(QLabel("Pan Plane RMSE:"), 0, 2)
-        self.lbl_step1_5_rmse_pan = QLabel("-")
-        self.lbl_step1_5_rmse_pan.setStyleSheet("color: #00e5ff; font-weight: bold;")
-        diag_layout.addWidget(self.lbl_step1_5_rmse_pan, 0, 3)
+        self.lbl_step2_rmse_pan = QLabel("-")
+        self.lbl_step2_rmse_pan.setStyleSheet("font-weight: bold;")
+        set_role(self.lbl_step2_rmse_pan, tone="value")
+        diag_layout.addWidget(self.lbl_step2_rmse_pan, 0, 3)
 
         diag_layout.addWidget(QLabel("Axis Orthogonality Error:"), 1, 0)
-        self.lbl_step1_5_ortho_err = QLabel("-")
-        self.lbl_step1_5_ortho_err.setStyleSheet("color: #ffca28; font-weight: bold;")
-        diag_layout.addWidget(self.lbl_step1_5_ortho_err, 1, 1)
+        self.lbl_step2_ortho_err = QLabel("-")
+        self.lbl_step2_ortho_err.setStyleSheet("font-weight: bold;")
+        set_role(self.lbl_step2_ortho_err, status="warning")
+        diag_layout.addWidget(self.lbl_step2_ortho_err, 1, 1)
 
-        step1_5_diag_box.setLayout(diag_layout)
-        dash_hc_layout.addWidget(step1_5_diag_box)
+        step2_diag_box.setLayout(diag_layout)
+        dash_hc_layout.addWidget(step2_diag_box)
         dash_hc_layout.addStretch()
 
-        dash_page_head_cam.setLayout(dash_hc_layout)
+        head_dash_box.setLayout(dash_hc_layout)
 
-        # Stack to hold both pages
-        self.dash_stack = QStackedWidget()
-        self.dash_stack.addWidget(dash_page_arm_marker)
-        self.dash_stack.addWidget(dash_page_head_cam)
-        dash_layout.addWidget(self.dash_stack)
+        dash_layout.addWidget(dash_page_arm_marker)
         dash_box.setLayout(dash_layout)
 
         col2_layout.addWidget(home_offset_box)
@@ -2109,24 +2015,27 @@ class UnifiedCalibrationApp(QWidget):
         ind_layout.addWidget(self.indicator)
         self.status_label = QLabel("Not Detected")
         self.status_label.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        self.status_label.setStyleSheet("color: #ff1744;")
+        set_role(self.status_label, status="error")
         ind_layout.addWidget(self.status_label)
         ind_layout.addStretch()
         status_layout.addLayout(ind_layout)
 
         self.temp_label = QLabel(self.get_temp_label_text())
-        self.temp_label.setStyleSheet("color: #fb8c00; font-weight: bold; font-size: 11px;")
+        self.temp_label.setStyleSheet("font-weight: bold; font-size: 11px;")
+        set_role(self.temp_label, tone="value")
         status_layout.addWidget(self.temp_label)
 
         btn_layout = QHBoxLayout()
         self.btn_monitor = QPushButton("Marker Monitor: OFF")
-        self.btn_monitor.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_monitor.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_monitor, variant="move")
         self.btn_monitor.setCheckable(True)
         self.btn_monitor.toggled.connect(self.on_monitor_toggled)
         self.btn_monitor.setFixedHeight(26)
 
-        self.btn_camera_feed = QPushButton("Camera Feed")
-        self.btn_camera_feed.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_camera_feed = QPushButton("Live View")
+        self.btn_camera_feed.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_camera_feed, variant="move")
         self.btn_camera_feed.clicked.connect(self.toggle_camera_feed_dialog)
         self.btn_camera_feed.setFixedHeight(26)
 
@@ -2145,10 +2054,11 @@ class UnifiedCalibrationApp(QWidget):
         log_header = QHBoxLayout()
         console_title = QLabel("Execution Console Logs")
         console_title.setFont(QFont("Segoe UI", 10, QFont.Bold))
-        console_title.setStyleSheet("color: #ffffff; margin-bottom: 2px;")
+        console_title.setStyleSheet(f"color: {color('text.strong')}; margin-bottom: 2px;")
 
         self.btn_show_plot = QPushButton("Show Calibration Plot")
-        self.btn_show_plot.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; font-size: 11px; border-radius: 4px; border: 1px solid #111111;")
+        self.btn_show_plot.setStyleSheet("font-weight: bold; font-size: 11px; border-radius: 4px;")
+        set_role(self.btn_show_plot, variant="move")
         self.btn_show_plot.setFixedHeight(24)
         self.btn_show_plot.clicked.connect(self.open_plot_dialog)
 
@@ -2192,11 +2102,11 @@ class UnifiedCalibrationApp(QWidget):
         self.video_label = QLabel("Camera Feed Loading...")
         self.video_label.setAlignment(Qt.AlignCenter)
         self.video_label.setMinimumSize(480, 300)
-        self.video_label.setStyleSheet("background-color: black; color: white; border: 2px solid #2d2d2d; border-radius: 8px;")
+        self.video_label.setStyleSheet(f"background-color: {color('surface.video')}; color: {color('text.strong')}; border: 2px solid {color('surface.divider')}; border-radius: 8px;")
         int_left.addWidget(self.video_label, 3)
 
         instr_box = QGroupBox("Calibration Guidelines")
-        instr_box.setStyleSheet("QGroupBox::title { color: #ff1744; font-weight: bold; }")
+        instr_box.setStyleSheet(f"QGroupBox::title {{ color: {color('status.error')}; font-weight: bold; }}")
         instr_layout = QVBoxLayout()
         instructions = [
             "1. Ensure the calibration board is recognized correctly (green overlay).",
@@ -2206,7 +2116,8 @@ class UnifiedCalibrationApp(QWidget):
         ]
         for text in instructions:
             lbl = QLabel(text)
-            lbl.setStyleSheet("color: #ff5252; font-weight: bold;")
+            lbl.setStyleSheet("font-weight: bold;")
+            set_role(lbl, tone="guide")
             instr_layout.addWidget(lbl)
         instr_box.setLayout(instr_layout)
         int_left.addWidget(instr_box, 1)
@@ -2215,34 +2126,41 @@ class UnifiedCalibrationApp(QWidget):
         controls_box = QGroupBox("Calibration Controls")
         controls_layout = QVBoxLayout()
 
-        self.chk_int_guide = QCheckBox("Show Guide Overlay")
+        self.chk_int_guide = ToggleSwitch("Show Guide Overlay")
         self.chk_int_guide.setChecked(True)
-        self.chk_int_guide.setStyleSheet("color: #00e5ff; font-weight: bold;")
+        self.chk_int_guide.setStyleSheet(f"color: {color('tone.value')}; font-weight: bold;")
         self.chk_int_guide.stateChanged.connect(self.on_guide_changed)
+        self.checker_input = CheckerSizeInput(self.intrinsics_calibrator, compact=True)
+        self.checker_input.changed.connect(self.on_checker_size_changed)
+        controls_layout.addWidget(self.checker_input)
         controls_layout.addWidget(self.chk_int_guide)
 
         self.btn_int_capture = QPushButton("CAPTURE FRAME (C)")
         self.btn_int_capture.setMinimumHeight(45)
-        self.btn_int_capture.setStyleSheet("background-color: #1e88e5; color: white; font-size: 13px; font-weight: bold; border-radius: 4px;")
+        self.btn_int_capture.setStyleSheet("font-size: 13px; font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_int_capture, variant="primary")
         self.btn_int_capture.clicked.connect(self.capture_intrinsics_frame)
         controls_layout.addWidget(self.btn_int_capture)
 
         self.btn_int_calibrate = QPushButton("RUN CALIBRATION")
         self.btn_int_calibrate.setMinimumHeight(45)
-        self.btn_int_calibrate.setStyleSheet("background-color: #43a047; color: white; font-size: 13px; font-weight: bold; border-radius: 4px;")
+        self.btn_int_calibrate.setStyleSheet("font-size: 13px; font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_int_calibrate, variant="run")
         self.btn_int_calibrate.clicked.connect(self.run_intrinsics_calibration)
         controls_layout.addWidget(self.btn_int_calibrate)
 
         self.btn_int_save = QPushButton("SAVE PARAMETERS")
         self.btn_int_save.setMinimumHeight(45)
-        self.btn_int_save.setStyleSheet("background-color: #fb8c00; color: #000000; font-size: 13px; font-weight: bold; border-radius: 4px;")
+        self.btn_int_save.setStyleSheet("font-size: 13px; font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_int_save, variant="save")
         self.btn_int_save.clicked.connect(self.save_intrinsics_calibration)
         self.btn_int_save.setEnabled(False)
         controls_layout.addWidget(self.btn_int_save)
 
         self.btn_int_reset = QPushButton("RESET CAPTURES")
         self.btn_int_reset.setMinimumHeight(30)
-        self.btn_int_reset.setStyleSheet("background-color: #546e7a; color: white; font-weight: bold; font-size: 12px; border-radius: 4px;")
+        self.btn_int_reset.setStyleSheet("font-weight: bold; font-size: 12px; border-radius: 4px;")
+        set_role(self.btn_int_reset, variant="neutral")
         self.btn_int_reset.clicked.connect(self.reset_intrinsics_captures)
         controls_layout.addWidget(self.btn_int_reset)
 
@@ -2257,11 +2175,11 @@ class UnifiedCalibrationApp(QWidget):
         stats_layout2 = QHBoxLayout()
         self.lbl_captured = QLabel("Captured Frames: 0")
         self.lbl_captured.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        self.lbl_captured.setStyleSheet("color: #2979ff;")
+        set_role(self.lbl_captured, tone="value")
 
         self.lbl_temp = QLabel(self.get_temp_label_text())
         self.lbl_temp.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        self.lbl_temp.setStyleSheet("color: #ff5500;")
+        set_role(self.lbl_temp, tone="value")
 
         stats_layout2.addWidget(self.lbl_captured)
         stats_layout2.addStretch()
@@ -2270,26 +2188,27 @@ class UnifiedCalibrationApp(QWidget):
 
         self.btn_reconnect_cam = QPushButton(tr("common.reconnect_camera"))
         self.btn_reconnect_cam.setMinimumHeight(34)
-        self.btn_reconnect_cam.setStyleSheet("background-color: #00838f; color: white; font-size: 11px; font-weight: bold; border-radius: 4px;")
+        self.btn_reconnect_cam.setStyleSheet("font-size: 11px; font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_reconnect_cam, variant="move")
         self.btn_reconnect_cam.clicked.connect(self.reconnect_camera)
 
         # Exposure / Brightness Adjustment Box
         exposure_box = QGroupBox("Camera Exposure / Brightness")
-        exposure_box.setStyleSheet("QGroupBox::title { color: #00e5ff; font-weight: bold; font-size: 13px;}")
+        exposure_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.value')}; font-weight: bold; font-size: 13px;}}")
         exp_layout = QVBoxLayout()
         exp_layout.setSpacing(8)
 
         self.lbl_exposure_guide = QLabel(tr("wizard.slides.slide_exposure.brightness_guide"))
-        self.lbl_exposure_guide.setStyleSheet("color: #dddddd; font-size: 12px; font-weight: bold;")
+        self.lbl_exposure_guide.setStyleSheet(f"color: {color('text.emphasis')}; font-size: 12px; font-weight: bold;")
         self.lbl_exposure_guide.setWordWrap(True)
         exp_layout.addWidget(self.lbl_exposure_guide)
 
         init_auto = getattr(self, 'saved_camera_auto_exposure', True)
         init_exp = getattr(self, 'saved_camera_exposure_value', 6000)
 
-        self.chk_auto_exposure = QCheckBox(tr("common.auto_exposure"))
+        self.chk_auto_exposure = ToggleSwitch(tr("common.auto_exposure"))
         self.chk_auto_exposure.setChecked(init_auto)
-        self.chk_auto_exposure.setStyleSheet("color: #ffffff; font-weight: bold;")
+        self.chk_auto_exposure.setStyleSheet(f"color: {color('text.strong')}; font-weight: bold;")
         self.chk_auto_exposure.toggled.connect(self.on_auto_exposure_toggled)
         exp_layout.addWidget(self.chk_auto_exposure)
 
@@ -2311,7 +2230,8 @@ class UnifiedCalibrationApp(QWidget):
         exp_val_row.addWidget(self.spin_exposure)
 
         self.lbl_exposure_ms = QLabel("")
-        self.lbl_exposure_ms.setStyleSheet("color: #ffd700; font-weight: bold; min-width: 90px;")
+        self.lbl_exposure_ms.setStyleSheet("font-weight: bold; min-width: 90px;")
+        set_role(self.lbl_exposure_ms, tone="headline")
         exp_val_row.addWidget(self.lbl_exposure_ms)
         exp_layout.addLayout(exp_val_row)
 
@@ -2325,33 +2245,40 @@ class UnifiedCalibrationApp(QWidget):
         exp_layout.addWidget(self.slider_exposure)
 
         self.lbl_exposure_range = QLabel("")
-        self.lbl_exposure_range.setStyleSheet("color: #9e9e9e; font-size: 11px;")
+        self.lbl_exposure_range.setStyleSheet(f"color: {color('text.muted')}; font-size: 11px;")
         exp_layout.addWidget(self.lbl_exposure_range)
 
         # Action Buttons: APPLY and CANCEL
         btn_row1 = QHBoxLayout()
         self.btn_apply_exp = QPushButton(tr("common.apply").upper())
         self.btn_apply_exp.setMinimumHeight(35)
-        self.btn_apply_exp.setStyleSheet("background-color: #388e3c; color: white; font-size: 12px; font-weight: bold; border-radius: 4px;")
+        self.btn_apply_exp.setStyleSheet("font-size: 12px; font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_apply_exp, variant="run")
         self.btn_apply_exp.clicked.connect(self.apply_camera_exposure)
         btn_row1.addWidget(self.btn_apply_exp)
 
         self.btn_cancel_exp = QPushButton(tr("common.cancel").upper())
         self.btn_cancel_exp.setMinimumHeight(35)
-        self.btn_cancel_exp.setStyleSheet("background-color: #546e7a; color: white; font-size: 12px; font-weight: bold; border-radius: 4px;")
+        self.btn_cancel_exp.setStyleSheet("font-size: 12px; font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_cancel_exp, variant="neutral")
         self.btn_cancel_exp.clicked.connect(self.cancel_camera_exposure)
         btn_row1.addWidget(self.btn_cancel_exp)
         exp_layout.addLayout(btn_row1)
 
         # The exposure is kept in memory only (setting.yaml is not written).
         self.lbl_exposure_not_saved = QLabel(tr("wizard.slides.slide_exposure.not_saved_warn"))
-        self.lbl_exposure_not_saved.setStyleSheet("color: #ffb74d; font-size: 12px; font-weight: bold;")
+        self.lbl_exposure_not_saved.setStyleSheet("font-size: 12px; font-weight: bold;")
+        set_role(self.lbl_exposure_not_saved, status="warning")
         self.lbl_exposure_not_saved.setWordWrap(True)
         exp_layout.addWidget(self.lbl_exposure_not_saved)
 
         exposure_box.setLayout(exp_layout)
 
         int_right.addWidget(stats_box2)
+        self.lbl_int_hint = QLabel()
+        self.lbl_int_hint.setWordWrap(True)
+        self.lbl_int_hint.setStyleSheet("font-weight: bold;")
+        int_right.addWidget(self.lbl_int_hint)
         int_right.addWidget(controls_box)
         int_right.addStretch()
 
@@ -2365,7 +2292,7 @@ class UnifiedCalibrationApp(QWidget):
         self.video_label_exposure = QLabel("Camera Feed Loading...")
         self.video_label_exposure.setAlignment(Qt.AlignCenter)
         self.video_label_exposure.setMinimumSize(480, 300)
-        self.video_label_exposure.setStyleSheet("background-color: black; color: white; border: 2px solid #2d2d2d; border-radius: 8px;")
+        self.video_label_exposure.setStyleSheet(f"background-color: {color('surface.video')}; color: {color('text.strong')}; border: 2px solid {color('surface.divider')}; border-radius: 8px;")
         # Same marker recognition/jitter panel as the wizard exposure slide.
         exp_left = QVBoxLayout()
         exp_left.addWidget(self.video_label_exposure, 1)
@@ -2384,7 +2311,7 @@ class UnifiedCalibrationApp(QWidget):
         camera_top_layout.setContentsMargins(6, 6, 6, 6)
         cam_header = QHBoxLayout()
         self.lbl_camera_tab_info = QLabel("")
-        self.lbl_camera_tab_info.setStyleSheet("color: #dddddd; font-weight: bold; font-size: 13px;")
+        self.lbl_camera_tab_info.setStyleSheet(f"color: {color('text.emphasis')}; font-weight: bold; font-size: 13px;")
         cam_header.addWidget(self.lbl_camera_tab_info)
         self.lbl_camera_serial_status = QLabel("")
         self.lbl_camera_serial_status.setWordWrap(True)
@@ -2411,25 +2338,28 @@ class UnifiedCalibrationApp(QWidget):
         container_layout.addStretch(1)  # Top Stretch to push contents down to center
 
         self.overview_title = QLabel("Calibration Process Overview")
-        self.overview_title.setStyleSheet("font-size: 24px; font-weight: bold; color: #ffeb3b;")
+        self.overview_title.setStyleSheet("font-size: 24px; font-weight: bold;")
+        set_role(self.overview_title, tone="headline")
         self.overview_title.setAlignment(Qt.AlignCenter)
         container_layout.addWidget(self.overview_title)
 
-        self.overview_link = QLabel('GitHub Repository: <a href="https://github.com/RainbowRobotics/rby1-calibration" style="color: #00e5ff; font-weight: bold;">https://github.com/RainbowRobotics/rby1-calibration</a>')
+        self.overview_link = QLabel(f'GitHub Repository: <a href="https://github.com/RainbowRobotics/rby1-calibration" style="color: {color("tone.value")}; font-weight: bold;">https://github.com/RainbowRobotics/rby1-calibration</a>')
         self.overview_link.setStyleSheet("font-size: 15px;")
         self.overview_link.setAlignment(Qt.AlignCenter)
         self.overview_link.setOpenExternalLinks(True)
         container_layout.addWidget(self.overview_link)
 
         self.overview_duration = QLabel("Estimated Execution Time: ~20 minutes")
-        self.overview_duration.setStyleSheet("font-size: 16px; font-weight: bold; color: #00e5ff;")
+        self.overview_duration.setStyleSheet("font-size: 16px; font-weight: bold;")
+        set_role(self.overview_duration, tone="value")
         self.overview_duration.setAlignment(Qt.AlignCenter)
         container_layout.addWidget(self.overview_duration)
 
         container_layout.addSpacing(25)  # Add spacing before the start button
 
         self.btn_start_wizard = QPushButton(tr("wizard.btn_start_wizard"))
-        self.btn_start_wizard.setStyleSheet("background-color: #d84315; color: white; font-weight: bold; font-size: 18px; padding: 10px;")
+        self.btn_start_wizard.setStyleSheet("font-weight: bold; font-size: 18px; padding: 10px;")
+        set_role(self.btn_start_wizard, variant="primary")
         self.btn_start_wizard.setFixedWidth(200)
         self.btn_start_wizard.clicked.connect(self.show_wizard_ui)
         container_layout.addWidget(self.btn_start_wizard, alignment=Qt.AlignCenter)
@@ -2446,7 +2376,7 @@ class UnifiedCalibrationApp(QWidget):
         overview_tab.setLayout(overview_layout)
 
         # ==========================================
-        # Top-level tabs (2026-09-30): Wizard / Camera / Advanced (Step 1 + Step 2 sub-tabs)
+        # Top-level tabs (2026-09-30): Wizard / Camera / Advanced (Step 1 + Step 2 + Step 3 sub-tabs)
         # ==========================================
         # 2026-11-17: the Advanced (840) and Camera tabs set the window's minimum height; on a screen lower
         # than that, Linux window managers refuse to maximize and only the height fits. They scroll instead.
@@ -2464,31 +2394,44 @@ class UnifiedCalibrationApp(QWidget):
         advanced_layout.setContentsMargins(0, 0, 0, 0)
         self.advanced_tabs = QTabWidget()
         self.advanced_tabs.addTab(main_tab, "Step 1")
+
+        # Same three columns as Step 1; the shared boxes and STOP MOTION are moved in on tab change.
+        step2_tab = QWidget()
+        step2_columns = QHBoxLayout(step2_tab)
+        step2_columns.setContentsMargins(5, 5, 5, 5)
+        self._step2_col1, self._step2_col2, self._step2_col3 = QVBoxLayout(), QVBoxLayout(), QVBoxLayout()
+        self._step2_col1.addWidget(head_cam_box, 1)
+        self._step2_col2.addWidget(head_dash_box, 1)
+        step2_columns.addLayout(self._step2_col1, 1)
+        step2_columns.addLayout(self._step2_col2, 3)
+        step2_columns.addLayout(self._step2_col3, 3)
+        self.advanced_tabs.addTab(step2_tab, "Step 2")
         advanced_layout.addWidget(self.advanced_tabs)
         self.left_tabs.addTab(scrollable(advanced_tab), "Advanced")
 
         # ==========================================
-        # Step 2 Tab: Shared widgets + empty Box1
+        # Step 3 Tab: Shared widgets + empty Box1
         # ==========================================
-        step2_tab = QWidget()
-        step2_layout = QVBoxLayout()
-        step2_layout.setContentsMargins(5, 5, 5, 5)
+        step3_tab = QWidget()
+        step3_layout = QVBoxLayout()
+        step3_layout.setContentsMargins(5, 5, 5, 5)
 
-        # Step 2 Top Row for shared widgets (conn_head_box and home_offset_box)
-        self.step2_top_row = QHBoxLayout()
-        self.step2_top_row.setSpacing(10)
-        step2_layout.addLayout(self.step2_top_row)
+        # Step 3 Top Row for shared widgets (conn_head_box and home_offset_box)
+        self.step3_top_row = QHBoxLayout()
+        self.step3_top_row.setSpacing(10)
+        step3_layout.addLayout(self.step3_top_row)
 
-        # Step 2 columns: Left (Config + Actions), Right (status + log)
-        step2_columns = QHBoxLayout()
+        # Step 3 columns: Left (Config + Actions), Right (status + log)
+        step3_columns = QHBoxLayout()
 
-        # Step 2 Left Column
-        self.step2_left_col = QVBoxLayout()
+        # Step 3 Left Column
+        self.step3_left_col = QVBoxLayout()
         # Placeholders for reparented widgets — Config and Actions boxes go here
 
         # Config Box (replaces Box1 — mirrors calibration_ui Config section)
         config_box = QGroupBox("Config")
-        config_box.setStyleSheet("QGroupBox { border: 1px solid #555; border-radius: 4px; } QGroupBox::title { color: #2979ff; font-weight: bold; }")
+        config_box.setStyleSheet(f"QGroupBox {{ border: 1px solid {color('surface.border_strong')}; border-radius: 4px; }} "
+                                 f"QGroupBox::title {{ color: {color('tone.section')}; font-weight: bold; }}")
         config_layout = QVBoxLayout()
         config_layout.setSpacing(4)
         config_layout.setContentsMargins(6, 6, 6, 6)
@@ -2496,169 +2439,180 @@ class UnifiedCalibrationApp(QWidget):
         # Mode selector
         mode_row = QHBoxLayout()
         mode_row.addWidget(QLabel("Mode:"))
-        self.step2_mode_sel = QComboBox()
-        self.step2_mode_sel.addItems(["live", "npz", "sim"])
-        self.step2_mode_sel.setStyleSheet("background-color: #2a2a2a; color: white;")
+        self.step3_mode_sel = QComboBox()
+        self.step3_mode_sel.addItems(["live", "npz", "sim"])
+        self.step3_mode_sel.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')};")
         if self.ui_only or self.robot is None:
-            self.step2_mode_sel.setCurrentText("sim")
-        mode_row.addWidget(self.step2_mode_sel)
+            self.step3_mode_sel.setCurrentText("sim")
+        mode_row.addWidget(self.step3_mode_sel)
         config_layout.addLayout(mode_row)
 
         # Path input
         path_row = QHBoxLayout()
         path_row.addWidget(QLabel("Path:"))
-        self.step2_path_input = QLineEdit("result/result_step2/dataset_YYYYMMDD_HHMMSS.npz")
-        self.step2_path_input.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
-        path_row.addWidget(self.step2_path_input)
+        self.step3_path_input = QLineEdit("result/result_step3/dataset_YYYYMMDD_HHMMSS.npz")
+        self.step3_path_input.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
+        path_row.addWidget(self.step3_path_input)
         config_layout.addLayout(path_row)
 
         # Estimated samples label
-        self.step2_est_samples_label = QLabel("Est. Samples: 0")
-        self.step2_est_samples_label.setStyleSheet("color: #2979ff; font-weight: bold; font-size: 11px;")
-        config_layout.addWidget(self.step2_est_samples_label)
+        self.step3_est_samples_label = QLabel("Est. Samples: 0")
+        self.step3_est_samples_label.setStyleSheet("font-weight: bold; font-size: 11px;")
+        set_role(self.step3_est_samples_label, tone="value")
+        config_layout.addWidget(self.step3_est_samples_label)
 
         # Auto Motion Step parameters
         auto_step_row = QHBoxLayout()
         auto_step_row.addWidget(QLabel("Angle(deg):"))
-        self.step2_angle_step = QLineEdit("5.0")
-        self.step2_angle_step.setFixedWidth(45)
-        self.step2_angle_step.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
-        auto_step_row.addWidget(self.step2_angle_step)
+        self.step3_angle_step = QLineEdit("5.0")
+        self.step3_angle_step.setFixedWidth(45)
+        self.step3_angle_step.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
+        auto_step_row.addWidget(self.step3_angle_step)
 
         auto_step_row.addWidget(QLabel("Pos(m):"))
-        self.step2_pos_step = QLineEdit("0.03")
-        self.step2_pos_step.setFixedWidth(45)
-        self.step2_pos_step.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
-        auto_step_row.addWidget(self.step2_pos_step)
+        self.step3_pos_step = QLineEdit("0.03")
+        self.step3_pos_step.setFixedWidth(45)
+        self.step3_pos_step.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
+        auto_step_row.addWidget(self.step3_pos_step)
         config_layout.addLayout(auto_step_row)
 
         auto_step_row2 = QHBoxLayout()
         auto_step_row2.addWidget(QLabel("Step(m):"))
-        self.step2_step_x = QLineEdit("0.03")
-        self.step2_step_x.setFixedWidth(45)
-        self.step2_step_x.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
-        auto_step_row2.addWidget(self.step2_step_x)
+        self.step3_step_x = QLineEdit("0.03")
+        self.step3_step_x.setFixedWidth(45)
+        self.step3_step_x.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
+        auto_step_row2.addWidget(self.step3_step_x)
 
         auto_step_row2.addWidget(QLabel("Max X(m):"))
-        self.step2_max_x = QLineEdit("0.4")
-        self.step2_max_x.setFixedWidth(45)
-        self.step2_max_x.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 2px;")
-        auto_step_row2.addWidget(self.step2_max_x)
+        self.step3_max_x = QLineEdit("0.4")
+        self.step3_max_x.setFixedWidth(45)
+        self.step3_max_x.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 2px;")
+        auto_step_row2.addWidget(self.step3_max_x)
         config_layout.addLayout(auto_step_row2)
 
         # Head status label
-        self.step2_head_status_label = QLabel("Auto Motion: 0/0")
-        self.step2_head_status_label.setStyleSheet("color: #aaaaaa; font-size: 11px;")
-        config_layout.addWidget(self.step2_head_status_label)
+        self.step3_head_status_label = QLabel("Auto Motion: 0/0")
+        self.step3_head_status_label.setStyleSheet("font-size: 11px;")
+        set_role(self.step3_head_status_label, status="idle")
+        config_layout.addWidget(self.step3_head_status_label)
 
         # Apply Joint Offset checkbox (instead of full joint offset box)
         jo_row = QHBoxLayout()
-        self.chk_apply_joint_offset = QCheckBox("Apply Joint Offset")
+        self.chk_apply_joint_offset = ToggleSwitch("Apply Joint Offset")
         self.chk_apply_joint_offset.setChecked(True)
-        self.chk_apply_joint_offset.setStyleSheet("color: #cccccc; font-weight: bold;")
+        self.chk_apply_joint_offset.setStyleSheet(f"color: {color('text.primary')}; font-weight: bold;")
         self.chk_apply_joint_offset.toggled.connect(self._on_apply_joint_offset_toggled)
         jo_row.addWidget(self.chk_apply_joint_offset)
 
         self.lbl_jo_status = QLabel("ACTIVE")
-        self.lbl_jo_status.setStyleSheet("color: #00e676; font-weight: bold; font-size: 11px;")
+        self.lbl_jo_status.setStyleSheet("font-weight: bold; font-size: 11px;")
+        set_role(self.lbl_jo_status, status="success")
         jo_row.addWidget(self.lbl_jo_status)
         jo_row.addStretch()
         config_layout.addLayout(jo_row)
 
         config_layout.addStretch()
         config_box.setLayout(config_layout)
-        self.step2_left_col.addWidget(config_box, 1)
+        self.step3_left_col.addWidget(config_box, 1)
 
-        self.step2_angle_step.textChanged.connect(self.update_step2_est_samples)
-        self.step2_pos_step.textChanged.connect(self.update_step2_est_samples)
-        self.step2_step_x.textChanged.connect(self.update_step2_est_samples)
-        self.step2_max_x.textChanged.connect(self.update_step2_est_samples)
-        self.step2_mode_sel.currentTextChanged.connect(self.on_step2_mode_changed)
-        QTimer.singleShot(100, self.update_step2_est_samples)
+        self.step3_angle_step.textChanged.connect(self.update_step3_est_samples)
+        self.step3_pos_step.textChanged.connect(self.update_step3_est_samples)
+        self.step3_step_x.textChanged.connect(self.update_step3_est_samples)
+        self.step3_max_x.textChanged.connect(self.update_step3_est_samples)
+        self.step3_mode_sel.currentTextChanged.connect(self.on_step3_mode_changed)
+        QTimer.singleShot(100, self.update_step3_est_samples)
 
         # Actions Box (mirrors calibration_ui Actions section)
         actions_box = QGroupBox("Actions")
-        actions_box.setStyleSheet("QGroupBox { border: 1px solid #333333; border-radius: 4px; } QGroupBox::title { color: #ffffff; font-weight: bold; }")
+        actions_box.setStyleSheet(f"QGroupBox {{ border: 1px solid {color('surface.border')}; border-radius: 4px; }} "
+                                  f"QGroupBox::title {{ color: {color('text.strong')}; font-weight: bold; }}")
         actions_layout = QVBoxLayout()
         actions_layout.setSpacing(4)
         actions_layout.setContentsMargins(6, 6, 6, 6)
 
         # Top row: Stop (Zero Pose is located in Calibration Status above)
         top_action_row = QHBoxLayout()
-        self.btn_step2_stop = QPushButton("Stop")
-        self.btn_step2_stop.setStyleSheet("background-color: #c0392b; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step2_stop.setFixedHeight(28)
-        self.btn_step2_stop.clicked.connect(self.stop_motion)
-        top_action_row.addWidget(self.btn_step2_stop)
+        self.btn_step3_stop = QPushButton("Stop")
+        self.btn_step3_stop.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step3_stop, variant="danger")
+        self.btn_step3_stop.setFixedHeight(28)
+        self.btn_step3_stop.clicked.connect(self.stop_motion)
+        top_action_row.addWidget(self.btn_step3_stop)
         actions_layout.addLayout(top_action_row)
 
         # Numbered actions row 1
         act_row1 = QHBoxLayout()
-        self.btn_step2_init_pose = QPushButton("1) Init Pose")
-        self.btn_step2_init_pose.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step2_init_pose.setFixedHeight(28)
-        self.btn_step2_init_pose.clicked.connect(self.step2_init_pose)
-        act_row1.addWidget(self.btn_step2_init_pose)
+        self.btn_step3_init_pose = QPushButton("1) Init Pose")
+        self.btn_step3_init_pose.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step3_init_pose, variant="move")
+        self.btn_step3_init_pose.setFixedHeight(28)
+        self.btn_step3_init_pose.clicked.connect(self.step3_init_pose)
+        act_row1.addWidget(self.btn_step3_init_pose)
 
-        self.btn_step2_auto_motion = QPushButton("2) Auto Motion")
-        self.btn_step2_auto_motion.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step2_auto_motion.setFixedHeight(28)
-        self.btn_step2_auto_motion.clicked.connect(self.step2_auto_motion)
-        act_row1.addWidget(self.btn_step2_auto_motion)
+        self.btn_step3_auto_motion = QPushButton("2) Auto Motion")
+        self.btn_step3_auto_motion.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step3_auto_motion, variant="run")
+        self.btn_step3_auto_motion.setFixedHeight(28)
+        self.btn_step3_auto_motion.clicked.connect(self.step3_auto_motion)
+        act_row1.addWidget(self.btn_step3_auto_motion)
         actions_layout.addLayout(act_row1)
 
         # Numbered actions row 2
         act_row2 = QHBoxLayout()
-        self.btn_step2_calculate = QPushButton("3) Calculate")
-        self.btn_step2_calculate.setStyleSheet("background-color: #27ae60; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step2_calculate.setFixedHeight(28)
-        self.btn_step2_calculate.clicked.connect(self.step2_calculate)
-        act_row2.addWidget(self.btn_step2_calculate)
+        self.btn_step3_calculate = QPushButton("3) Calculate")
+        self.btn_step3_calculate.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step3_calculate, variant="run")
+        self.btn_step3_calculate.setFixedHeight(28)
+        self.btn_step3_calculate.clicked.connect(self.step3_calculate)
+        act_row2.addWidget(self.btn_step3_calculate)
 
-        self.btn_step2_clear = QPushButton("4) Clear Samples")
-        self.btn_step2_clear.setStyleSheet("background-color: #34495e; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step2_clear.setFixedHeight(28)
-        self.btn_step2_clear.clicked.connect(self.step2_clear_samples)
-        act_row2.addWidget(self.btn_step2_clear)
+        self.btn_step3_clear = QPushButton("4) Clear Samples")
+        self.btn_step3_clear.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step3_clear, variant="neutral")
+        self.btn_step3_clear.setFixedHeight(28)
+        self.btn_step3_clear.clicked.connect(self.step3_clear_samples)
+        act_row2.addWidget(self.btn_step3_clear)
         actions_layout.addLayout(act_row2)
 
         # Numbered actions row 3
         act_row3 = QHBoxLayout()
-        self.btn_step2_apply_home = QPushButton("5) Apply Home Offset")
-        self.btn_step2_apply_home.setStyleSheet("background-color: #d35400; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step2_apply_home.setFixedHeight(28)
-        self.btn_step2_apply_home.clicked.connect(self.step2_apply_home_offset)
-        act_row3.addWidget(self.btn_step2_apply_home)
+        self.btn_step3_apply_home = QPushButton("5) Apply Home Offset")
+        self.btn_step3_apply_home.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step3_apply_home, variant="apply")
+        self.btn_step3_apply_home.setFixedHeight(28)
+        self.btn_step3_apply_home.clicked.connect(self.step3_apply_home_offset)
+        act_row3.addWidget(self.btn_step3_apply_home)
 
-        self.btn_step2_check_state = QPushButton("6) Check Calibration State")
-        self.btn_step2_check_state.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; border-radius: 4px; border: 1px solid #111111;")
-        self.btn_step2_check_state.setFixedHeight(28)
-        self.btn_step2_check_state.clicked.connect(self.step2_check_calibration_state)
-        act_row3.addWidget(self.btn_step2_check_state)
+        self.btn_step3_check_state = QPushButton("6) Check Calibration State")
+        self.btn_step3_check_state.setStyleSheet("font-weight: bold; border-radius: 4px;")
+        set_role(self.btn_step3_check_state, variant="move")
+        self.btn_step3_check_state.setFixedHeight(28)
+        self.btn_step3_check_state.clicked.connect(self.step3_check_calibration_state)
+        act_row3.addWidget(self.btn_step3_check_state)
         actions_layout.addLayout(act_row3)
 
         # Sample count label
-        self.step2_sample_count_label = QLabel("Shared Samples: 0")
-        self.step2_sample_count_label.setStyleSheet("color: #cccccc; font-weight: bold; font-size: 11px;")
-        actions_layout.addWidget(self.step2_sample_count_label)
+        self.step3_sample_count_label = QLabel("Shared Samples: 0")
+        self.step3_sample_count_label.setStyleSheet(f"color: {color('text.primary')}; font-weight: bold; font-size: 11px;")
+        actions_layout.addWidget(self.step3_sample_count_label)
 
         actions_layout.addStretch()
         actions_box.setLayout(actions_layout)
-        self.step2_left_col.addWidget(actions_box, 1)
+        self.step3_left_col.addWidget(actions_box, 1)
 
-        # Step 2 Right Column
-        self.step2_right_col = QVBoxLayout()
+        # Step 3 Right Column
+        self.step3_right_col = QVBoxLayout()
         # status_box and log_box (without plot button) go here
 
-        step2_columns.addLayout(self.step2_left_col, 1)
-        step2_columns.addLayout(self.step2_right_col, 1)
+        step3_columns.addLayout(self.step3_left_col, 1)
+        step3_columns.addLayout(self.step3_right_col, 1)
 
-        step2_layout.addLayout(step2_columns)
+        step3_layout.addLayout(step3_columns)
 
 
-        step2_tab.setLayout(step2_layout)
+        step3_tab.setLayout(step3_layout)
 
-        self.advanced_tabs.addTab(step2_tab, "Step 2")
+        self.advanced_tabs.addTab(step3_tab, "Step 3")
         self.advanced_tabs.currentChanged.connect(lambda _index: self.on_left_tab_changed(self.left_tabs.currentIndex()))
 
         # Keep references for reparenting logic
@@ -2677,12 +2631,13 @@ class UnifiedCalibrationApp(QWidget):
         top_bar.setContentsMargins(5, 5, 5, 5)
 
         self.lbl_lang_select = QLabel(tr("common.language") + ":")
-        self.lbl_lang_select.setStyleSheet("font-weight: bold; font-size: 14px; color: #ffeb3b;")
+        self.lbl_lang_select.setStyleSheet("font-weight: bold; font-size: 14px;")
+        set_role(self.lbl_lang_select, tone="headline")
 
         self.combo_lang = QComboBox()
         self.combo_lang.addItems(["English", "한국어"])
         self.combo_lang.setCurrentIndex(0 if LanguageManager.instance().current_lang == "en" else 1)
-        self.combo_lang.setStyleSheet("font-weight: bold; font-size: 14px; padding: 4px 12px; background-color: #2b2b2b; color: #ffffff; border-radius: 4px; min-width: 140px;")
+        self.combo_lang.setStyleSheet(f"font-weight: bold; font-size: 14px; padding: 4px 12px; background-color: {color('surface.raised')}; color: {color('text.strong')}; border-radius: 4px; min-width: 140px;")
         self.combo_lang.currentIndexChanged.connect(self.on_language_combo_changed)
 
         top_bar.addWidget(self.lbl_lang_select)
@@ -2694,7 +2649,8 @@ class UnifiedCalibrationApp(QWidget):
 
         self.btn_quit_global = QPushButton("QUIT")
         self.btn_quit_global.setMinimumHeight(40)
-        self.btn_quit_global.setStyleSheet("background-color: #b71c1c; color: white; font-weight: bold; font-size: 14px; border-radius: 6px; border: 1px solid #111111;")
+        self.btn_quit_global.setStyleSheet("font-weight: bold; font-size: 14px; border-radius: 6px;")
+        set_role(self.btn_quit_global, variant="danger")
         self.btn_quit_global.clicked.connect(self.close)
         outer_layout.addWidget(self.btn_quit_global)
 
@@ -2709,8 +2665,8 @@ class UnifiedCalibrationApp(QWidget):
         self.log_msg("="*60)
         self.log_msg("[RECOMMENDED SEQUENCE]")
         self.log_msg("  1. Calibrate camera intrinsics first if needed (Step 1 > Camera tab).")
-        self.log_msg("  2. Calibrate joint offsets using Joint subtab.")
-        self.log_msg("  3. Perform marker bracket sweeps using Marker subtab.")
+        self.log_msg("  2. Run Step 1 (Auto subtab): joint offsets and marker brackets of both arms.")
+        self.log_msg("  3. Run Step 2 (Step 2 tab) and Step 3; the Check subtab only shows numbers.")
         self.log_msg("  4. Control head and verify offsets as a final check.")
         self.log_msg("="*60)
 
@@ -2745,8 +2701,13 @@ class UnifiedCalibrationApp(QWidget):
             self.camera_tabs.setTabText(self.CAMERA_SUB_EXPOSURE, tr("main_tabs.camera_exposure"))
         if hasattr(self, 'marker_monitor_panel'):
             self.marker_monitor_panel.retranslate()
+        if hasattr(self, 'perf_check_panel'):
+            self.perf_check_panel.retranslate()
+            self.workflow_tabs.setTabText(self.workflow_tabs.indexOf(self.perf_check_panel), tr("main_tabs.tab_perf_check"))
         if hasattr(self, 'int_busy'):
             self.int_busy.retranslate()
+        if hasattr(self, 'checker_input'):
+            self.checker_input.retranslate()
         if hasattr(self, 'lbl_exposure_not_saved'):
             self.lbl_exposure_not_saved.setText(tr("wizard.slides.slide_exposure.not_saved_warn"))
         if hasattr(self, 'lbl_exposure_guide'):
@@ -2754,6 +2715,7 @@ class UnifiedCalibrationApp(QWidget):
         if hasattr(self, 'advanced_tabs'):
             self.advanced_tabs.setTabText(self.ADV_SUB_STEP1, tr("main_tabs.tab_step1"))
             self.advanced_tabs.setTabText(self.ADV_SUB_STEP2, tr("main_tabs.tab_step2"))
+            self.advanced_tabs.setTabText(self.ADV_SUB_STEP3, tr("main_tabs.tab_step3"))
         self.refresh_camera_tab_info()
         if hasattr(self, 'btn_start_wizard'):
             self.btn_start_wizard.setText(tr("wizard.btn_start_wizard"))
@@ -2800,7 +2762,7 @@ class UnifiedCalibrationApp(QWidget):
         if action == "head_pose":
             self.update_head_pose_status()
         elif action == "samples":
-            self.update_step2_est_samples()
+            self.update_step3_est_samples()
         elif action == "sample_counts":
             self.update_sample_counts()
 
@@ -2819,7 +2781,7 @@ class UnifiedCalibrationApp(QWidget):
         if label:
             label.setWordWrap(True)
             label.setMinimumHeight(100)
-            label.setStyleSheet("QLabel { font-size: 13px; color: #ffffff; padding: 10px; line-height: 1.4; }")
+            label.setStyleSheet(f"QLabel {{ font-size: 13px; color: {color('text.strong')}; padding: 10px; line-height: 1.4; }}")
 
         return msg_box.exec()
 
@@ -2828,15 +2790,6 @@ class UnifiedCalibrationApp(QWidget):
             self._log_msg_slot(msg)
         else:
             self.log_signal_safe.emit(msg)
-
-    def _write_step2_log(self, msg):
-        log_file = os.path.join(CONFIG_PATHS["txt_dir"], "step2_capture_log.txt")
-        try:
-            FileStorage.ensure_dir(CONFIG_PATHS["txt_dir"], exist_ok=True)
-            with FileStorage.open(log_file, "a") as f:
-                f.write(msg + "\n")
-        except Exception as e:
-            self.log_msg(f"Failed to write step2 log: {e}")
 
     def safe_cancel_control(self):
         self.core.robot_address = self.ip_input.text().strip()
@@ -2853,10 +2806,10 @@ class UnifiedCalibrationApp(QWidget):
         if hasattr(self, 'head_camera_calibrator') and self.head_camera_calibrator:
             self.head_camera_calibrator.include_head_motion = checked
 
-        if hasattr(self, 'btn_step1_5_ready'):
-            self.btn_step1_5_ready.setEnabled(checked)
-        if hasattr(self, 'btn_step1_5_start'):
-            self.btn_step1_5_start.setEnabled(checked)
+        if hasattr(self, 'btn_step2_ready'):
+            self.btn_step2_ready.setEnabled(checked)
+        if hasattr(self, 'btn_step2_start'):
+            self.btn_step2_start.setEnabled(checked)
 
         if hasattr(self, 'chk_servo_head'):
             self.chk_servo_head.blockSignals(True)
@@ -2875,21 +2828,28 @@ class UnifiedCalibrationApp(QWidget):
 
     def update_robot_connection_status(self):
         is_connected = self.robot is not None
+        set_button_busy(self.btn_connect, False)
+        if getattr(self, 'wizard_widget', None) is not None:
+            set_button_busy(self.wizard_widget.btn_wizard_connect, False)
+        # C-2 (2026-12-02): connected = neutral; not connected = warning colours, which no button variant has.
+        warning = f"background-color: {color('status.warning')}; color: {color('text.on_save')}; "
         if is_connected:
             self.btn_connect.setText("CONNECTED")
-            self.btn_connect.setStyleSheet("background-color: #757575; color: #ffffff; font-weight: bold; padding: 4px 8px; font-size: 11px;")
+            self.btn_connect.setStyleSheet("font-weight: bold; padding: 4px 8px; font-size: 11px;")
+            set_role(self.btn_connect, variant="neutral")
             self.btn_connect.setEnabled(True)
             if hasattr(self, 'wizard_widget') and self.wizard_widget:
                 self.wizard_widget.btn_wizard_connect.setText(tr("wizard.btn_connected"))
-                self.wizard_widget.btn_wizard_connect.setStyleSheet("background-color: #757575; color: #ffffff; font-weight: bold; padding: 8px 16px; font-size: 15px;")
+                self.wizard_widget.btn_wizard_connect.setStyleSheet("font-weight: bold; padding: 8px 16px; font-size: 15px;")
+                set_role(self.wizard_widget.btn_wizard_connect, variant="neutral")
                 self.wizard_widget.mark_step_completed(self.wizard_widget.SLIDE_ROBOT_CONNECT, True, ("wizard.st.connected", {}))
         else:
             self.btn_connect.setText("CONNECT")
-            self.btn_connect.setStyleSheet("background-color: #ff9800; color: #000000; font-weight: bold; padding: 4px 8px; font-size: 11px;")
+            self.btn_connect.setStyleSheet(warning + "font-weight: bold; padding: 4px 8px; font-size: 11px;")
             self.btn_connect.setEnabled(True)
             if hasattr(self, 'wizard_widget') and self.wizard_widget:
                 self.wizard_widget.btn_wizard_connect.setText(tr("wizard.btn_connect"))
-                self.wizard_widget.btn_wizard_connect.setStyleSheet("background-color: #ff9800; color: #000000; font-weight: bold; padding: 8px 16px; font-size: 15px;")
+                self.wizard_widget.btn_wizard_connect.setStyleSheet(warning + "font-weight: bold; padding: 8px 16px; font-size: 15px;")
                 self.wizard_widget.mark_step_completed(self.wizard_widget.SLIDE_ROBOT_CONNECT, False, ("wizard.st.disconnected", {}))
 
     def sync_connection_settings(self, source='main'):
@@ -3066,6 +3026,18 @@ class UnifiedCalibrationApp(QWidget):
             self.active_teaching_mode = None
 
     def connect_robot(self):
+        # The connect waits in a nested event loop that holds clicks back; they arrive when it ends. A second
+        # click on the connect button made meanwhile must not disconnect the robot that was just connected.
+        if getattr(self, "robot_connecting", False):
+            return
+        self.robot_connecting = True
+        try:
+            self._toggle_robot_connection()
+        finally:
+            QApplication.processEvents()
+            self.robot_connecting = False
+
+    def _toggle_robot_connection(self):
         if self.core.is_busy:
             self.log_msg("Stop the current sequence before changing the connection.")
             return
@@ -3084,7 +3056,6 @@ class UnifiedCalibrationApp(QWidget):
             self.head_camera_calibrator.robot_version = "1.2"
             if self.core.observer is not None:
                 self.core.bind_robot(None, "1.2")
-            self.update_joint_modes()
             self.load_offsets_from_yaml()
             self.update_applied_offset_label()
             self.update_robot_connection_status()
@@ -3108,12 +3079,16 @@ class UnifiedCalibrationApp(QWidget):
 
             # Update connection button to loading state
             self.btn_connect.setText("CONNECTING...")
-            self.btn_connect.setStyleSheet("background-color: #ffb74d; color: #000000; font-weight: bold; padding: 4px 8px; font-size: 11px;")
-            self.btn_connect.setEnabled(False)
+            # Connecting = running (C-2); update_robot_connection_status clears it on every way out.
+            self.btn_connect.setStyleSheet("font-weight: bold; padding: 4px 8px; font-size: 11px;")
+            set_role(self.btn_connect, variant="primary")
+            set_button_busy(self.btn_connect, True)
             QApplication.processEvents()
 
-            robot = self.core.connect_robot(addr, model, include_head=head_enabled,
-                                            simulated=self.ui_only or self.core.is_simulated)
+            simulated = self.ui_only or self.core.is_simulated
+            robot = call_off_ui_thread(lambda: self.core.open_robot_session(
+                addr, model, include_head=head_enabled, simulated=simulated))
+            self.core.bind_robot(robot)
 
             self.robot = robot
 
@@ -3175,7 +3150,6 @@ class UnifiedCalibrationApp(QWidget):
                 self.head_camera_calibrator.robot_version = detected_version
 
                 # Update UI modes and offsets based on version classification
-                self.update_joint_modes()
                 self.load_offsets_from_yaml()
                 self.update_applied_offset_label()
 
@@ -3188,9 +3162,9 @@ class UnifiedCalibrationApp(QWidget):
                 self.load_bracket_design_values()
 
                 if self.ui_only:
-                    self.step2_mode_sel.setCurrentText("sim")
-                elif self.step2_mode_sel.currentText() != "npz":
-                    self.step2_mode_sel.setCurrentText("live")
+                    self.step3_mode_sel.setCurrentText("sim")
+                elif self.step3_mode_sel.currentText() != "npz":
+                    self.step3_mode_sel.setCurrentText("live")
 
                 self.log_msg(f"[INFO] Robot successfully connected and initialized (Classified Version: {detected_version}).")
                 self.update_robot_connection_status()
@@ -3202,48 +3176,13 @@ class UnifiedCalibrationApp(QWidget):
             self.log_msg(f"[ERROR] Connection failure: {e}")
             self.update_robot_connection_status()
 
-    def on_arm_side_changed(self, text):
-        new_side = "left" if "Left" in text else "right"
-        if self.arm_side != new_side:
-            self.arm_side = new_side
-            self.ready_done_joint = False
-            self.ready_done_marker = False
-            self.log_msg(f"[INFO] Changed active arm to {self.arm_side.upper()}. Cleared loaded datasets.")
-            self.marker_data_4 = None
-            self.marker_data_5 = None
-            self.marker_data_6 = None
-            self.joint_sweep_data = None
-
-            # Sync current offsets with active arm_side from memory store (do not reload from yaml disk)
-            is_v13 = self.get_robot_version() == "1.3"
-            for arm in ["left", "right"]:
-                self.joint_offsets[arm]["wrist_pitch"] = self.joint_offsets_store.get(arm, {}).get("joint5", 0.0)
-                if is_v13:
-                    self.joint_offsets[arm]["wrist_roll"] = self.joint_offsets_store.get(arm, {}).get("joint6", 0.0)
-                    self.joint_offsets[arm]["wrist_yaw2"] = 0.0
-                else:
-                    self.joint_offsets[arm]["wrist_roll"] = 0.0
-                    self.joint_offsets[arm]["wrist_yaw2"] = self.joint_offsets_store.get(arm, {}).get("joint6", 0.0)
-                self.joint_offsets[arm]["elbow"] = self.joint_offsets_store.get(arm, {}).get("joint3", 0.0)
-            self.marker_calibrator.joint_offsets = self.joint_offsets
-            self.joint_calibrator.joint_offsets = self.joint_offsets
-            self.update_applied_offset_label()
-
-            self.load_bracket_design_values()
-
-            # Sync dropdown indexes between controls (blocking signals to avoid cycles)
-            self.arm_sel.blockSignals(True)
-            idx = 1 if self.arm_side == "left" else 0
-            self.arm_sel.setCurrentIndex(idx)
-            self.arm_sel.blockSignals(False)
-
     def on_monitor_toggled(self, checked):
         if checked:
             self.btn_monitor.setText("Marker Monitor: ON")
-            self.btn_monitor.setStyleSheet("background-color: #ffeb3b; color: black; font-weight: bold;")
+            set_role(self.btn_monitor, variant="save")
         else:
             self.btn_monitor.setText("Marker Monitor: OFF")
-            self.btn_monitor.setStyleSheet("")
+            set_role(self.btn_monitor, variant="move")
 
     def show_wizard_ui(self):
         if hasattr(self, 'overview_container') and self.overview_container:
@@ -3280,10 +3219,10 @@ class UnifiedCalibrationApp(QWidget):
         self.indicator.set_detected(detected)
         if detected:
             self.status_label.setText("Detected")
-            self.status_label.setStyleSheet("color: #00e676;")
+            set_role(self.status_label, status="success")
         else:
             self.status_label.setText("Not Detected")
-            self.status_label.setStyleSheet("color: #ff1744;")
+            set_role(self.status_label, status="error")
 
     def poll_camera_status(self):
         # Monitoring consumes camera snapshots; calibration alone requests observations.
@@ -3341,8 +3280,9 @@ class UnifiedCalibrationApp(QWidget):
         if hasattr(self, 'wizard_widget') and self.wizard_widget is not None:
             self.wizard_widget.check_pose_init_done = False
 
-        # Reparent shared widgets between Step 1 and Step 2 (both under the Advanced tab)
-        self._reparent_shared_widgets(self.is_step2_view_active())
+        # Reparent shared widgets into the Advanced sub-tab on screen (Step 1 when another top tab is)
+        on_advanced = index == self.TAB_ADVANCED and hasattr(self, 'advanced_tabs')
+        self._reparent_shared_widgets(self.advanced_tabs.currentIndex() if on_advanced else self.ADV_SUB_STEP1)
         self.refresh_camera_tab_info()
 
         dialog_visible = self.is_any_camera_dialog_visible()
@@ -3353,7 +3293,7 @@ class UnifiedCalibrationApp(QWidget):
                 self.poll_timer.stop()
             self.video_timer.start(50)
         elif index == self.TAB_ADVANCED:
-            # Step 1 / Step 2 have no camera feed of their own -- poll, unless a feed dialog is open
+            # The Advanced sub-tabs have no camera feed of their own -- poll, unless a feed dialog is open
             if self.video_timer.isActive():
                 self.video_timer.stop()
             if dialog_visible:
@@ -3378,15 +3318,15 @@ class UnifiedCalibrationApp(QWidget):
 
     @staticmethod
     def camera_serial_status(info):
-        """(text, colour): whether this camera unit (S/N) has its own saved intrinsics.
+        """(text, status role): whether this camera unit (S/N) has its own saved intrinsics.
 
-        Green only when the unit's own file is in use; otherwise the model's shared file, the stored
-        file or the factory values are, which is what the red line calls the default values."""
+        Green only when the unit's own file is in use; otherwise the factory values are, which is
+        what the red line calls the default values."""
         if not info.get("serial_number"):
-            return tr("main_tabs.camera_serial_unknown"), "#ff1744"
+            return tr("main_tabs.camera_serial_unknown"), "error"
         if info.get("intrinsics_serial_matched"):
-            return tr("main_tabs.camera_serial_registered"), "#00e676"
-        return tr("main_tabs.camera_serial_unregistered"), "#ff1744"
+            return tr("main_tabs.camera_serial_registered"), "success"
+        return tr("main_tabs.camera_serial_unregistered"), "error"
 
     def refresh_camera_tab_info(self):
         """Camera tab header: model, S/N and whether that S/N has its own saved intrinsics."""
@@ -3401,47 +3341,52 @@ class UnifiedCalibrationApp(QWidget):
                 info = None
         if not info:
             self.lbl_camera_tab_info.setText(tr("main_tabs.camera_info_none"))
-            self.lbl_camera_tab_info.setStyleSheet("color: #f44336; font-weight: bold; font-size: 13px;")
+            self.lbl_camera_tab_info.setStyleSheet("font-weight: bold; font-size: 13px;")
+            set_role(self.lbl_camera_tab_info, status="error")
             self.lbl_camera_serial_status.setText("")
             return
         unknown = tr("wizard.slides.slide_0.cam_unknown")
         self.lbl_camera_tab_info.setText(tr(
             "main_tabs.camera_unit", model=(info.get("camera_model") or unknown).upper(),
             serial=info.get("serial_number") or unknown))
-        self.lbl_camera_tab_info.setStyleSheet("color: #dddddd; font-weight: bold; font-size: 13px;")
-        status, color = self.camera_serial_status(info)
-        self.lbl_camera_serial_status.setText(status)
-        self.lbl_camera_serial_status.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 13px;")
+        self.lbl_camera_tab_info.setStyleSheet(f"color: {color('text.emphasis')}; font-weight: bold; font-size: 13px;")
+        text, status = self.camera_serial_status(info)
+        self.lbl_camera_serial_status.setText(text)
+        self.lbl_camera_serial_status.setStyleSheet("font-weight: bold; font-size: 13px;")
+        set_role(self.lbl_camera_serial_status, status=status)
 
-    def _on_workflow_tab_changed(self, index):
-        """Automatically toggle Column 2 Dashboard between Arm/Marker and Head/Camera."""
-        if hasattr(self, 'dash_stack') and self.dash_stack is not None:
-            if index == 3:  # Head & Cam subtab
-                self.dash_stack.setCurrentIndex(1)
-            else:
-                self.dash_stack.setCurrentIndex(0)
-
-    def _reparent_shared_widgets(self, step2_active):
-        """Move shared GroupBoxes between the Step 1 and Step 2 layouts (Advanced tab)."""
+    def _reparent_shared_widgets(self, view):
+        """Move shared GroupBoxes into the Advanced sub-tab `view` (ADV_SUB_STEP1/2/3)."""
         if not hasattr(self, 'conn_head_box') or self.conn_head_box is None:
             return
-        if not hasattr(self, 'step2_left_col'):
+        if not hasattr(self, 'step3_left_col'):
             return
 
-        if step2_active:  # Switching TO Step 2
-            # Move shared widgets into Step 2 layout
-            self.step2_top_row.insertWidget(0, self.conn_head_box)
-            self.step2_top_row.insertWidget(1, self.home_offset_box)
-            self.step2_top_row.insertWidget(2, self.status_box)
+        if view == self.ADV_SUB_STEP2:
+            self._step2_col1.insertWidget(0, self.conn_head_box)
+            self._head_cam_layout.insertWidget(0, self.btn_stop_motion)
+            self._step2_col2.insertWidget(0, self.home_offset_box)
+            self._step2_col3.insertWidget(0, self.status_box)
+            self._step2_col3.insertWidget(1, self.log_box)
+            self._step2_col3.setStretchFactor(self.log_box, 1)
+            if hasattr(self, 'btn_show_plot'):
+                self.btn_show_plot.show()
 
-            self.step2_right_col.insertWidget(0, self.log_box)
-            self.step2_right_col.setStretchFactor(self.log_box, 1)
+        elif view == self.ADV_SUB_STEP3:
+            # Move shared widgets into Step 3 layout
+            self.step3_top_row.insertWidget(0, self.conn_head_box)
+            self.step3_top_row.insertWidget(1, self.home_offset_box)
+            self.step3_top_row.insertWidget(2, self.status_box)
+
+            self.step3_right_col.insertWidget(0, self.log_box)
+            self.step3_right_col.setStretchFactor(self.log_box, 1)
 
             if hasattr(self, 'btn_show_plot'):
                 self.btn_show_plot.hide()
 
         else:  # Switching TO Step 1 (or any other tab)
             self._step1_col1.insertWidget(0, self.conn_head_box)
+            self._workflow_layout.insertWidget(1, self.btn_stop_motion)
             self._step1_col2.insertWidget(0, self.home_offset_box)
             self._step1_col3.insertWidget(0, self.status_box)
             self._step1_col3.insertWidget(1, self.log_box)
@@ -3455,82 +3400,82 @@ class UnifiedCalibrationApp(QWidget):
     # =============================================
 
     @idle_core_action
-    def move_to_ready_pose_step1_5(self):
+    def move_to_ready_pose_step2(self):
         if not getattr(self, 'include_head_motion', True):
-            self.log_msg("[INFO] Headless mode: Robot has no head. Step 1.5 Head & Camera calibration is not required.")
+            self.log_msg("[INFO] Headless mode: Robot has no head. Step 2 Head & Camera calibration is not required.")
             return
 
         self.log_msg("\n[Head & Camera] Moving to Ready Pose (Dual-arm Init Pose)...")
-        self.btn_step1_5_ready.setEnabled(False)
-        self.btn_step1_5_start.setEnabled(False)
+        self.btn_step2_ready.setEnabled(False)
+        self.btn_step2_start.setEnabled(False)
         self.stop_requested = False
         if not hasattr(self, 'head_cam_stop_event') or self.head_cam_stop_event is None:
             self.head_cam_stop_event = self.core.stop_event
         self.head_cam_stop_event.clear()
 
-        self.step1_5_ready_worker = HeadCamReadyWorker(self._sync_core_state(), self.head_cam_stop_event)
-        self.step1_5_ready_worker.log_signal.connect(self.log_msg)
-        self.step1_5_ready_worker.finished_signal.connect(self._on_step1_5_ready_finished)
-        self.step1_5_ready_worker.start()
+        self.step2_ready_worker = HeadCamReadyWorker(self._sync_core_state(), self.head_cam_stop_event)
+        self.step2_ready_worker.log_signal.connect(self.log_msg)
+        self.step2_ready_worker.finished_signal.connect(self._on_step2_ready_finished)
+        self.step2_ready_worker.start()
 
-    def _on_step1_5_ready_finished(self, success, err_msg):
-        self.btn_step1_5_ready.setEnabled(True)
-        self.btn_step1_5_start.setEnabled(True)
+    def _on_step2_ready_finished(self, success, err_msg):
+        self.btn_step2_ready.setEnabled(True)
+        self.btn_step2_start.setEnabled(True)
         if success:
             self.log_msg("[Head & Camera] [SUCCESS] Ready Pose reached. Stationary arm markers verified.")
         else:
             self.log_msg(f"[Head & Camera] [ERROR] Ready pose move failed: {err_msg}")
 
     @idle_core_action
-    def start_calibration_step1_5(self):
+    def start_calibration_step2(self):
         if not getattr(self, 'include_head_motion', True):
-            self.log_msg("[INFO] Headless mode: Robot has no head. Step 1.5 Head & Camera calibration is not required.")
+            self.log_msg("[INFO] Headless mode: Robot has no head. Step 2 Head & Camera calibration is not required.")
             return
 
         try:
-            pan_r = float(self.step1_5_pan_range.text())
-            tilt_r = float(self.step1_5_tilt_range.text())
-            n_steps = int(self.step1_5_num_steps.text())
+            pan_r = float(self.step2_pan_range.text())
+            tilt_r = float(self.step2_tilt_range.text())
+            n_steps = int(self.step2_num_steps.text())
         except ValueError:
             self.log_msg("[ERROR] Invalid numeric parameters for Head Sweep.")
             return
 
-        self.btn_step1_5_ready.setEnabled(False)
-        self.btn_step1_5_start.setEnabled(False)
-        self.btn_step1_5_apply.setEnabled(False)
+        self.btn_step2_ready.setEnabled(False)
+        self.btn_step2_start.setEnabled(False)
+        self.btn_step2_apply.setEnabled(False)
         self.stop_requested = False
         if not hasattr(self, 'head_cam_stop_event') or self.head_cam_stop_event is None:
             self.head_cam_stop_event = self.core.stop_event
         self.head_cam_stop_event.clear()
 
-        self.step1_5_sweep_worker = HeadCamSweepWorker(
+        self.step2_sweep_worker = HeadCamSweepWorker(
             self._sync_core_state(), pan_r, tilt_r, n_steps, self.core.stop_event
         )
-        self.step1_5_sweep_worker.log_signal.connect(self.log_msg)
-        self.step1_5_sweep_worker.finished_signal.connect(self._on_step1_5_sweep_finished)
-        self.step1_5_sweep_worker.start()
+        self.step2_sweep_worker.log_signal.connect(self.log_msg)
+        self.step2_sweep_worker.finished_signal.connect(self._on_step2_sweep_finished)
+        self.step2_sweep_worker.start()
 
-    def _on_step1_5_sweep_finished(self, success, results):
-        self.btn_step1_5_ready.setEnabled(True)
-        self.btn_step1_5_start.setEnabled(True)
+    def _on_step2_sweep_finished(self, success, results):
+        self.btn_step2_ready.setEnabled(True)
+        self.btn_step2_start.setEnabled(True)
         if not success or not results or not results.get("success"):
             self.log_msg("[Head & Camera] [ERROR] Head Sweep Calibration failed or aborted.")
             return
 
-        self.btn_step1_5_apply.setEnabled(True)
+        self.btn_step2_apply.setEnabled(True)
         self.log_msg("[Head & Camera] Calibration complete. Updating monitoring tables...")
-        self._update_step1_5_tables(results)
+        self._update_step2_tables(results)
 
-    def _update_step1_5_tables(self, results):
+    def _update_step2_tables(self, results):
         head_offsets = results.get("head_offsets_deg", {})
         pan_off = head_offsets.get("pan", 0.0)
         tilt_off = head_offsets.get("tilt", 0.0)
 
-        self.tbl_step1_5_head_monitor.setItem(0, 0, QTableWidgetItem("0.000°"))
-        self.tbl_step1_5_head_monitor.setItem(0, 1, QTableWidgetItem(f"{pan_off:+.3f}°"))
+        self.tbl_step2_head_monitor.setItem(0, 0, QTableWidgetItem("0.000°"))
+        self.tbl_step2_head_monitor.setItem(0, 1, QTableWidgetItem(f"{pan_off:+.3f}°"))
 
-        self.tbl_step1_5_head_monitor.setItem(1, 0, QTableWidgetItem("0.000°"))
-        self.tbl_step1_5_head_monitor.setItem(1, 1, QTableWidgetItem(f"{tilt_off:+.3f}°"))
+        self.tbl_step2_head_monitor.setItem(1, 0, QTableWidgetItem("0.000°"))
+        self.tbl_step2_head_monitor.setItem(1, 1, QTableWidgetItem(f"{tilt_off:+.3f}°"))
 
         nom = results.get("nominal_mount_to_cam", [0.047, 0.009, 0.057, -90.0, 0.0, -90.0])
         cal = results.get("calibrated_mount_to_cam", nom)
@@ -3544,39 +3489,39 @@ class UnifiedCalibrationApp(QWidget):
             ("Z (mm)", nom[2]*1000.0, cal[2]*1000.0),
         ]
         for row_idx, (name, val_nom, val_cal) in enumerate(rpy_rows):
-            self.tbl_step1_5_cam_monitor.setItem(row_idx, 0, QTableWidgetItem(f"{val_nom:+.3f}"))
-            self.tbl_step1_5_cam_monitor.setItem(row_idx, 1, QTableWidgetItem(f"{val_cal:+.3f}"))
+            self.tbl_step2_cam_monitor.setItem(row_idx, 0, QTableWidgetItem(f"{val_nom:+.3f}"))
+            self.tbl_step2_cam_monitor.setItem(row_idx, 1, QTableWidgetItem(f"{val_cal:+.3f}"))
 
         q = results.get("quality", {})
-        self.lbl_step1_5_rmse_tilt.setText(f"{q.get('rmse_tilt_plane_mm', 0.0):.3f} mm")
-        self.lbl_step1_5_rmse_pan.setText(f"{q.get('rmse_pan_plane_mm', 0.0):.3f} mm")
-        self.lbl_step1_5_ortho_err.setText(f"{q.get('ortho_error_deg', 0.0):.3f}°")
+        self.lbl_step2_rmse_tilt.setText(f"{q.get('rmse_tilt_plane_mm', 0.0):.3f} mm")
+        self.lbl_step2_rmse_pan.setText(f"{q.get('rmse_pan_plane_mm', 0.0):.3f} mm")
+        self.lbl_step2_ortho_err.setText(f"{q.get('ortho_error_deg', 0.0):.3f}°")
 
     @idle_core_action
-    def apply_results_step1_5(self):
+    def apply_results_step2(self):
         ok = self.head_camera_calibrator.apply_calibration_results(log_callback=self.log_msg)
         if ok:
             self.log_msg("[Head & Camera] [SUCCESS] Applied calibrated parameters to setting.yaml and memory.")
-            self.btn_step1_5_apply.setEnabled(False)
+            self.btn_step2_apply.setEnabled(False)
         else:
             self.log_msg("[Head & Camera] [ERROR] Failed to apply calibration results.")
 
     # =============================================
-    # Step 2 Action Handlers
+    # Step 3 Action Handlers
     # =============================================
 
-    def on_step2_mode_changed(self, text):
-        self.log_msg(f"[INFO] Step 2 Mode changed to: '{text}'")
-        self.update_step2_est_samples()
+    def on_step3_mode_changed(self, text):
+        self.log_msg(f"[INFO] Step 3 Mode changed to: '{text}'")
+        self.update_step3_est_samples()
 
-    def update_step2_est_samples(self, *args):
+    def update_step3_est_samples(self, *args):
         if QThread.currentThread() != QApplication.instance().thread():
             self.update_ui_signal_safe.emit("samples")
             return
         try:
-            p = float(self.step2_pos_step.text())
-            step_x = float(self.step2_step_x.text())
-            m = float(self.step2_max_x.text())
+            p = float(self.step3_pos_step.text())
+            step_x = float(self.step3_step_x.text())
+            m = float(self.step3_max_x.text())
             if p <= 0 or step_x <= 0:
                 return
 
@@ -3584,17 +3529,17 @@ class UnifiedCalibrationApp(QWidget):
             if self.robot is not None and self.dyn_model is not None:
                 try:
                     # Sync config values for build_incremental_motion_plan
-                    self.auto_config.angle_step_deg = float(self.step2_angle_step.text())
-                    self.auto_config.position_step_m = float(self.step2_pos_step.text())
-                    self.auto_config.step_x_m = float(self.step2_step_x.text())
-                    self.auto_config.max_x = float(self.step2_max_x.text())
+                    self.auto_config.angle_step_deg = float(self.step3_angle_step.text())
+                    self.auto_config.position_step_m = float(self.step3_pos_step.text())
+                    self.auto_config.step_x_m = float(self.step3_step_x.text())
+                    self.auto_config.max_x = float(self.step3_max_x.text())
                     self.auto_config.max_loops = 1
 
                     active_arms = ["right", "left"]
                     temp_plan = build_incremental_motion_plan(
                         self.robot, self.dyn_model, self.auto_config, active_arms,
-                        include_head_motion=self.include_head_motion, wrist_diversity=self.step2_wrist_diversity(),
-                        skip_half_steps=load_step2_plan_options()["skip_half_steps"]
+                        include_head_motion=self.include_head_motion, wrist_diversity=self.step3_wrist_diversity(),
+                        skip_half_steps=load_step3_plan_options()["skip_half_steps"]
                     )
                     cnt = len(temp_plan)
 
@@ -3603,7 +3548,7 @@ class UnifiedCalibrationApp(QWidget):
                     T_fk = BaseCalibrator.compute_fk(self.robot, self.dyn_model, q_full, "ee_right", "link_torso_5")
                     current_x = T_fk[0, 3]
 
-                    self.step2_est_samples_label.setText(f"Est. Samples: {cnt} (from X={current_x:.3f})")
+                    self.step3_est_samples_label.setText(f"Est. Samples: {cnt} (from X={current_x:.3f})")
                     return
                 except:
                     pass
@@ -3615,28 +3560,9 @@ class UnifiedCalibrationApp(QWidget):
                 cnt = 33 * (int((m - current_x) / step_x) + 1)
             else:
                 cnt = 0
-            self.step2_est_samples_label.setText(f"Est. Samples: {cnt} (approx)")
+            self.step3_est_samples_label.setText(f"Est. Samples: {cnt} (approx)")
         except:
             pass
-
-    def get_capture_head_idx(self):
-        if self.model is None:
-            return None
-        return get_head_config(self.model)["head_idx"]
-
-    def get_active_arms(self):
-        arm_text = self.arm_sel.currentText()
-        if "Left" in arm_text:
-            return ["left"]
-        elif "Right" in arm_text:
-            return ["right"]
-        return ["right", "left"]
-
-    def get_target_arm_str(self):
-        active_arms = self.get_active_arms()
-        if len(active_arms) == 1:
-            return active_arms[0]
-        return "both"
 
     def ensure_home_offset_robot(self):
         if self.robot is None or self.model is None:
@@ -3723,35 +3649,19 @@ class UnifiedCalibrationApp(QWidget):
         return "\n".join(lines)
         return "\n".join(lines)
 
-    def infer_home_offset_apply_arm(self, requested_arm, json_path):
-        try:
-            offset_rad, _ = load_offset_from_json(str(json_path))
-        except Exception:
-            return requested_arm
-
-        if self.model is not None:
-            both_dof = len(self.model.right_arm_idx) + len(self.model.left_arm_idx)
-            if len(offset_rad) == both_dof:
-                return "both"
-
-        if len(offset_rad) == 14:
-            return "both"
-        return requested_arm
-
-
     @idle_core_action
     def move_to_all_auto_motions(self):
         if not self.auto_ready_done:
             self.auto_ready_done = True
 
-        if self.ui_only and self.step2_mode_sel.currentText() not in ["live", "sim"]:
-            self.step2_mode_sel.setCurrentText("sim")
+        if self.ui_only and self.step3_mode_sel.currentText() not in ["live", "sim"]:
+            self.step3_mode_sel.setCurrentText("sim")
 
         try:
-            if hasattr(self, 'step2_angle_step'): self.auto_config.angle_step_deg = float(self.step2_angle_step.text())
-            if hasattr(self, 'step2_pos_step'): self.auto_config.position_step_m = float(self.step2_pos_step.text())
-            if hasattr(self, 'step2_step_x'): self.auto_config.step_x_m = float(self.step2_step_x.text())
-            if hasattr(self, 'step2_max_x'): self.auto_config.max_x = float(self.step2_max_x.text())
+            if hasattr(self, 'step3_angle_step'): self.auto_config.angle_step_deg = float(self.step3_angle_step.text())
+            if hasattr(self, 'step3_pos_step'): self.auto_config.position_step_m = float(self.step3_pos_step.text())
+            if hasattr(self, 'step3_step_x'): self.auto_config.step_x_m = float(self.step3_step_x.text())
+            if hasattr(self, 'step3_max_x'): self.auto_config.max_x = float(self.step3_max_x.text())
             self.auto_config.max_loops = 1
         except Exception as e:
             self.log_msg(f"Failed to read auto config: {e}. Using current values.")
@@ -3762,8 +3672,8 @@ class UnifiedCalibrationApp(QWidget):
             try:
                 self.auto_motion_plan = build_incremental_motion_plan(
                     self.robot, self.dyn_model, self.auto_config, active_arms, include_head_motion=self.include_head_motion,
-                    wrist_diversity=self.step2_wrist_diversity(),
-                    skip_half_steps=load_step2_plan_options()["skip_half_steps"]
+                    wrist_diversity=self.step3_wrist_diversity(),
+                    skip_half_steps=load_step3_plan_options()["skip_half_steps"]
                 )
             except Exception as e:
                 self.log_msg(f"[ERROR] Failed to build motion plan: {e}")
@@ -3789,7 +3699,7 @@ class UnifiedCalibrationApp(QWidget):
         self.auto_motion_running = True
         self.log_msg("Auto Motion started in a background thread. Press Stop to cancel.")
 
-        self.auto_motion_thread = Step2AutoMotionWorker(self._sync_core_state(), self.auto_motion_plan, self.head_move_count, parent=self)
+        self.auto_motion_thread = Step3AutoMotionWorker(self._sync_core_state(), self.auto_motion_plan, self.head_move_count, parent=self)
         self.auto_motion_thread.log_signal.connect(self.log_msg)
         def on_finished(success, error_msg):
             self.auto_motion_running = False
@@ -3797,7 +3707,7 @@ class UnifiedCalibrationApp(QWidget):
             self.auto_save_current_dataset()
             if success:
                 self.log_msg("Auto motions sequence completed.")
-                self.step2_calculate()
+                self.step3_calculate()
             else:
                 self.log_msg(f"Auto motion error: {error_msg}")
         self.auto_motion_thread.finished_signal.connect(on_finished)
@@ -3837,11 +3747,7 @@ class UnifiedCalibrationApp(QWidget):
         q_head_list = np.array(self.shared_head_q_list) if self.shared_head_q_list else None
         T_meas_list = np.array(self.shared_T_list)
 
-        # Determine active arms based on joint dimensions
-        if q_arm_list.shape[1] == 14:
-            active_arms = ["right", "left"]
-        else:
-            active_arms = self.get_active_arms()
+        active_arms = ["right", "left"]
         optimize_head = self.include_head_motion
 
         try:
@@ -3863,21 +3769,21 @@ class UnifiedCalibrationApp(QWidget):
         if not isinstance(value, dict) or value.get("stage") != "collect":
             return
         total = value.get("pose_total") or 0
-        if hasattr(self, 'step2_head_status_label'):
+        if hasattr(self, 'step3_head_status_label'):
             label = f"Auto Motion: {value.get('pose_index', 0)}/{total}"
             if not self.include_head_motion:
                 label += " (headless)"
-            self.step2_head_status_label.setText(label)
-        if hasattr(self, 'step2_sample_count_label'):
-            self.step2_sample_count_label.setText(f"Shared Samples: {value.get('samples', 0)}")
+            self.step3_head_status_label.setText(label)
+        if hasattr(self, 'step3_sample_count_label'):
+            self.step3_sample_count_label.setText(f"Shared Samples: {value.get('samples', 0)}")
 
     def update_sample_counts(self):
         if QThread.currentThread() != QApplication.instance().thread():
             self.update_ui_signal_safe.emit("sample_counts")
             return
         sample_count = len(self.shared_arm_q_list)
-        if hasattr(self, 'step2_sample_count_label'):
-            self.step2_sample_count_label.setText(f"Shared Samples: {sample_count}")
+        if hasattr(self, 'step3_sample_count_label'):
+            self.step3_sample_count_label.setText(f"Shared Samples: {sample_count}")
 
     def get_auto_pose_target_count(self):
         if self.auto_motion_plan is not None:
@@ -3893,44 +3799,31 @@ class UnifiedCalibrationApp(QWidget):
         label = f"Auto Motion: {pose_idx}/{pose_target_count}"
         if not self.include_head_motion:
             label += " (headless)"
-        if hasattr(self, 'step2_head_status_label'):
-            self.step2_head_status_label.setText(label)
+        if hasattr(self, 'step3_head_status_label'):
+            self.step3_head_status_label.setText(label)
 
-
-    def run_optimizer(self, *args, **kwargs):
-        self._sync_core_state()
-        result = self.core.run("optimize", args=args, kwargs=kwargs)
-        self.last_sequence_result = result
-        self.last_result_path = self.core.last_result_path
-        if result.status == "failed":
-            raise RuntimeError(result.error)
-        return result
 
     def _on_apply_joint_offset_toggled(self, checked):
         """Toggle apply joint offset flag and update status label."""
         self.apply_joint_offset_flag = checked
         if checked:
             self.lbl_jo_status.setText("ACTIVE")
-            self.lbl_jo_status.setStyleSheet("color: #00e676; font-weight: bold; font-size: 11px;")
+            self.lbl_jo_status.setStyleSheet("font-weight: bold; font-size: 11px;")
+            set_role(self.lbl_jo_status, status="success")
         else:
             self.lbl_jo_status.setText("INACTIVE")
-            self.lbl_jo_status.setStyleSheet("color: #ff1744; font-weight: bold; font-size: 11px;")
+            self.lbl_jo_status.setStyleSheet("font-weight: bold; font-size: 11px;")
+            set_role(self.lbl_jo_status, status="error")
         self.log_msg(f"[INFO] Apply Joint Offset: {'ACTIVE' if checked else 'INACTIVE'}")
 
     @idle_core_action
-    def step2_zero_pose_check(self):
-        self.log_msg("[Step2] Zero Pose Check requested.")
+    def step3_zero_pose_check(self):
+        self.log_msg("[Step3] Zero Pose Check requested.")
         if not self.robot:
             self.log_msg("[ERROR] Robot is not connected!")
             return
 
-        arm = "both"
-
-        self.zero_pose_worker = Step2ZeroPoseCheckWorker(
-            self._sync_core_state(),
-            arm,
-            self.include_head_motion
-        )
+        self.zero_pose_worker = Step3ZeroPoseCheckWorker(self._sync_core_state(), self.include_head_motion)
         self.zero_pose_worker.log_signal.connect(self.log_msg)
         def on_finished(success, error_msg):
             if success:
@@ -3950,7 +3843,7 @@ class UnifiedCalibrationApp(QWidget):
         if not self.robot:
             self.log_msg("[ERROR] Robot is not connected!")
             return False
-        self.exposure_pose_worker = Step2ZeroPoseCheckWorker(self._sync_core_state(), "both", self.include_head_motion)
+        self.exposure_pose_worker = Step3ZeroPoseCheckWorker(self._sync_core_state(), self.include_head_motion)
         self.exposure_pose_worker.log_signal.connect(self.log_msg)
         self.exposure_pose_worker.finished_signal.connect(on_finished)
         self.exposure_pose_worker.start()
@@ -3984,14 +3877,9 @@ class UnifiedCalibrationApp(QWidget):
         self.gripper_pose_worker.start()
         return True
 
-    def step2_stop_auto_motion(self):
-        self.log_msg("[Step2] Stop Auto Motion requested.")
-        self.request_stop_all_auto_motion()
-        self.auto_save_current_dataset()
-
     @idle_core_action
-    def step2_init_pose(self, silent=False):
-        self.log_msg("[Step2] Init Pose requested.")
+    def step3_init_pose(self, silent=False):
+        self.log_msg("[Step3] Init Pose requested.")
         if not self.ui_only and not self.robot:
             self.log_msg("[ERROR] Robot is not connected!")
             return
@@ -4003,7 +3891,7 @@ class UnifiedCalibrationApp(QWidget):
 
         self.auto_motion_running = True
         active_arms = ["right", "left"]
-        self.auto_motion_thread = Step2InitPoseWorker(
+        self.auto_motion_thread = Step3InitPoseWorker(
             self._sync_core_state(),
             active_arms,
             self.auto_config.priority if hasattr(self, 'auto_config') else 0,
@@ -4017,14 +3905,14 @@ class UnifiedCalibrationApp(QWidget):
             if success:
                 self.auto_ready_done = True
                 try:
-                    if hasattr(self, 'step2_angle_step'):
-                        self.auto_config.angle_step_deg = float(self.step2_angle_step.text())
-                    if hasattr(self, 'step2_pos_step'):
-                        self.auto_config.position_step_m = float(self.step2_pos_step.text())
-                    if hasattr(self, 'step2_step_x'):
-                        self.auto_config.step_x_m = float(self.step2_step_x.text())
-                    if hasattr(self, 'step2_max_x'):
-                        self.auto_config.max_x = float(self.step2_max_x.text())
+                    if hasattr(self, 'step3_angle_step'):
+                        self.auto_config.angle_step_deg = float(self.step3_angle_step.text())
+                    if hasattr(self, 'step3_pos_step'):
+                        self.auto_config.position_step_m = float(self.step3_pos_step.text())
+                    if hasattr(self, 'step3_step_x'):
+                        self.auto_config.step_x_m = float(self.step3_step_x.text())
+                    if hasattr(self, 'step3_max_x'):
+                        self.auto_config.max_x = float(self.step3_max_x.text())
                     self.auto_config.max_loops = 1
                 except Exception as e:
                     self.log_msg(f"Failed to read auto config: {e}. Using default values.")
@@ -4047,7 +3935,7 @@ class UnifiedCalibrationApp(QWidget):
 
                 self.head_move_count = 0
                 self.update_head_pose_status()
-                self.update_step2_est_samples()
+                self.update_step3_est_samples()
 
                 if not silent:
                     self.show_message_box(
@@ -4065,11 +3953,11 @@ class UnifiedCalibrationApp(QWidget):
         self.auto_motion_thread.finished_signal.connect(on_finished)
         self.auto_motion_thread.start()
 
-    def step2_auto_motion(self):
-        self.log_msg("[Step2] Auto Motion requested.")
-        mode = self.step2_mode_sel.currentText()
+    def step3_auto_motion(self):
+        self.log_msg("[Step3] Auto Motion requested.")
+        mode = self.step3_mode_sel.currentText()
         if mode not in ["live", "sim"]:
-            self.log_msg("[Step2] Auto motion is only available in live or sim mode.")
+            self.log_msg("[Step3] Auto motion is only available in live or sim mode.")
             return
         if not self.ui_only and not self.robot:
             self.log_msg("[ERROR] Robot is not connected!")
@@ -4083,12 +3971,12 @@ class UnifiedCalibrationApp(QWidget):
             self.log_msg(f"Auto motion failed: {e}")
 
     @idle_core_action
-    def step2_calculate(self):
-        self.log_msg("[Step2] Calculate requested.")
+    def step3_calculate(self):
+        self.log_msg("[Step3] Calculate requested.")
 
         # Check if calculation is already running
         if hasattr(self, 'calc_worker') and self.calc_worker is not None and self.calc_worker.isRunning():
-            self.log_msg("[Step2] [WARNING] Optimization calculation is ALREADY running!")
+            self.log_msg("[Step3] [WARNING] Optimization calculation is ALREADY running!")
             QMessageBox.information(
                 self,
                 "Calculation In Progress",
@@ -4101,22 +3989,22 @@ class UnifiedCalibrationApp(QWidget):
             return
 
         try:
-            mode = self.step2_mode_sel.currentText().strip()
-            self.log_msg(f"\n[Step2] Calculate requested (Active Mode: '{mode}').")
+            mode = self.step3_mode_sel.currentText().strip()
+            self.log_msg(f"\n[Step3] Calculate requested (Active Mode: '{mode}').")
             active_arms = ["right", "left"]
-            has_step1_5 = self.include_head_motion and (
+            has_step2 = self.include_head_motion and (
                 hasattr(self, 'head_camera_calibrator') and
                 self.head_camera_calibrator is not None and
                 self.head_camera_calibrator.calibrated_results is not None and
                 not self.head_camera_calibrator.calibrated_results.get("skipped", False)
             )
 
-            if has_step1_5:
+            if has_step2:
                 optimize_head = self.include_head_motion
                 optimize_camera = True
                 lambda_cam_pos = 1.0
                 lambda_cam_rot = 100.0
-                self.log_msg("[INFO] Step 1.5 Camera parameters detected. Step 1.5 camera rotation is used as baseline (lambda_cam_rot=100.0), and camera XYZ translation is optimized within ±10mm in Step 2.")
+                self.log_msg("[INFO] Step 2 Camera parameters detected. Step 2 camera rotation is used as baseline (lambda_cam_rot=100.0), and camera XYZ translation is optimized within ±10mm in Step 3.")
             else:
                 optimize_head = self.include_head_motion
                 if not self.include_head_motion and optimize_head:
@@ -4134,14 +4022,9 @@ class UnifiedCalibrationApp(QWidget):
                     lambda_cam_pos = 1.0
                     lambda_cam_rot = 1e6
 
-            if len(active_arms) == 1:
-                cfg = get_arm_config(self.model, active_arms[0], version=self.get_robot_version())
-                ee_links = {active_arms[0]: cfg["ee_link"]}
-                ee_to_marker_nom = {active_arms[0]: cfg["ee_to_marker_nom"]}
-            else:
-                cfg = get_both_arm_config(self.model, version=self.get_robot_version())
-                ee_links = cfg["ee_links"]
-                ee_to_marker_nom = cfg["ee_to_marker_nom"]
+            cfg = get_both_arm_config(self.model, version=self.get_robot_version())
+            ee_links = cfg["ee_links"]
+            ee_to_marker_nom = cfg["ee_to_marker_nom"]
 
             head_cfg = get_head_config(self.model)
             # Robot zero the samples were collected at; None (npz, mixed or unknown) makes the
@@ -4157,65 +4040,35 @@ class UnifiedCalibrationApp(QWidget):
                     data_home_epoch = epochs.pop()
                 if data_home_epoch != self.core.home_epoch:
                     data_home_epoch = None
-                    self.log_msg("[Step2][WARN] The samples in memory were not all collected at the current robot zero "
+                    self.log_msg("[Step3][WARN] The samples in memory were not all collected at the current robot zero "
                                  "(a home offset was reset or applied since). The result will be analysis only; "
                                  "clear the samples and collect again to get an applicable result.")
 
-                self.log_msg(f"[Step2] Using live recorded dataset ({len(self.shared_arm_q_list)} samples in memory).")
+                self.log_msg(f"[Step3] Using live recorded dataset ({len(self.shared_arm_q_list)} samples in memory).")
                 q_arm_list = np.array(self.shared_arm_q_list)
                 q_head_list = np.array(self.shared_head_q_list) if self.shared_head_q_list else None
                 T_meas_list = np.array(self.shared_T_list)
 
-                if q_arm_list.shape[1] == 7 and len(active_arms) == 2:
-                    active_arms = ["right"]
-                    self.log_msg("[INFO] Single-arm dataset detected (7 joints). Switching active_arms to ['right'].")
-
-                if len(active_arms) == 1:
-                    if q_arm_list.shape[1] == 14:
-                        if active_arms[0] == "right":
-                            q_arm_list = q_arm_list[:, :7]
-                        else:
-                            q_arm_list = q_arm_list[:, 7:]
-                    if T_meas_list.ndim == 4 and T_meas_list.shape[1] == 2:
-                        if active_arms[0] == "right":
-                            T_meas_list = T_meas_list[:, 0]
-                        else:
-                            T_meas_list = T_meas_list[:, 1]
-
             elif mode == "npz":
-                npz_raw = self.step2_path_input.text().strip()
+                npz_raw = self.step3_path_input.text().strip()
                 npz_path = self.resolve_input_path(npz_raw)
-                self.log_msg(f"[Step2] Loading NPZ dataset from: {npz_path}")
+                self.log_msg(f"[Step3] Loading NPZ dataset from: {npz_path}")
                 q_arm_list, q_head_list, T_meas_list = load_npz_dataset(npz_path)
-                self.log_msg(f"[Step2] Loaded {len(q_arm_list)} samples from NPZ dataset.")
-
-                if q_arm_list.shape[1] == 7 and len(active_arms) == 2:
-                    active_arms = ["right"]
-                    self.log_msg("[INFO] Single-arm NPZ dataset detected (7 joints). Switching active_arms to ['right'].")
-
-                if len(active_arms) == 1:
-                    if q_arm_list.shape[1] == 14:
-                        if active_arms[0] == "right":
-                            q_arm_list = q_arm_list[:, :7]
-                        else:
-                            q_arm_list = q_arm_list[:, 7:]
-                    if T_meas_list.ndim == 4 and T_meas_list.shape[1] == 2:
-                        if active_arms[0] == "right":
-                            T_meas_list = T_meas_list[:, 0]
-                        else:
-                            T_meas_list = T_meas_list[:, 1]
+                self.log_msg(f"[Step3] Loaded {len(q_arm_list)} samples from NPZ dataset.")
 
             dataset_path, result_path = self.build_output_paths()
 
             # Disable calculate button and update UI status
-            if hasattr(self, 'btn_step2_calculate') and self.btn_step2_calculate is not None:
-                self.btn_step2_calculate.setEnabled(False)
-                self.btn_step2_calculate.setText("Calculating...")
-                self.btn_step2_calculate.setStyleSheet("background-color: #f57c00; color: white; font-weight: bold;")
+            if hasattr(self, 'btn_step3_calculate') and self.btn_step3_calculate is not None:
+                self.btn_step3_calculate.setText("Calculating...")
+                # Calculating = running (C-2); the solve runs in a worker, so the spinner turns.
+                self.btn_step3_calculate.setStyleSheet("font-weight: bold;")
+                set_role(self.btn_step3_calculate, variant="primary")
+                set_button_busy(self.btn_step3_calculate, True)
 
-            self.log_msg("[Step2] Optimization calculation started in background thread...")
+            self.log_msg("[Step3] Optimization calculation started in background thread...")
 
-            self.calc_worker = Step2CalculateWorker(
+            self.calc_worker = Step3CalculateWorker(
                 self._sync_core_state(),
                 active_arms,
                 optimize_head,
@@ -4231,36 +4084,39 @@ class UnifiedCalibrationApp(QWidget):
             self.calc_worker.log_signal.connect(self.log_msg)
 
             def on_finished(success, error_msg):
-                if hasattr(self, 'btn_step2_calculate') and self.btn_step2_calculate is not None:
-                    self.btn_step2_calculate.setEnabled(True)
-                    self.btn_step2_calculate.setText("3) Calculate")
-                    self.btn_step2_calculate.setStyleSheet("background-color: #2e7d32; color: white; font-weight: bold;")
+                if hasattr(self, 'btn_step3_calculate') and self.btn_step3_calculate is not None:
+                    set_button_busy(self.btn_step3_calculate, False)
+                    self.btn_step3_calculate.setEnabled(True)
+                    self.btn_step3_calculate.setText("3) Calculate")
+                    self.btn_step3_calculate.setStyleSheet("font-weight: bold;")
+                    set_role(self.btn_step3_calculate, variant="run")
 
                 if hasattr(self, 'wizard_widget') and self.wizard_widget is not None:
                     self.wizard_widget.stop_step5(success, error_msg if not success else "")
 
                 if success:
                     self.log_msg("Optimization finished successfully.")
-                    QMessageBox.information(self, "Step 2 Calculation", "Optimization finished successfully!\nCheck the logs and Result Output for details.")
+                    QMessageBox.information(self, "Step 3 Calculation", "Optimization finished successfully!\nCheck the logs and Result Output for details.")
                 else:
                     self.log_msg(f"[Error] Optimization failed: {error_msg}")
-                    QMessageBox.warning(self, "Step 2 Calculation Failed", f"Optimization failed:\n{error_msg}")
+                    QMessageBox.warning(self, "Step 3 Calculation Failed", f"Optimization failed:\n{error_msg}")
 
             self.calc_worker.finished_signal.connect(on_finished)
             self.calc_worker.start()
 
         except Exception as e:
-            if hasattr(self, 'btn_step2_calculate') and self.btn_step2_calculate is not None:
-                self.btn_step2_calculate.setEnabled(True)
-                self.btn_step2_calculate.setText("3) Calculate")
-                self.btn_step2_calculate.setStyleSheet("background-color: #2e7d32; color: white; font-weight: bold;")
+            if hasattr(self, 'btn_step3_calculate') and self.btn_step3_calculate is not None:
+                self.btn_step3_calculate.setEnabled(True)
+                self.btn_step3_calculate.setText("3) Calculate")
+                self.btn_step3_calculate.setStyleSheet("font-weight: bold;")
+                set_role(self.btn_step3_calculate, variant="run")
             QMessageBox.critical(self, "Calculate Error", str(e))
             self.log_msg(f"Calculate failed: {e}")
             QMessageBox.critical(self, "Calculate Error", str(e))
             self.log_msg(f"Calculate failed: {e}")
 
-    def step2_clear_samples(self):
-        self.log_msg("[Step2] Clear Samples requested.")
+    def step3_clear_samples(self):
+        self.log_msg("[Step3] Clear Samples requested.")
         self.stop_all_auto_motion_internal(cancel_robot=True)
         reset_motion_state()
         self.shared_arm_q_list.clear()
@@ -4276,8 +4132,8 @@ class UnifiedCalibrationApp(QWidget):
         self.update_head_pose_status()
         self.log_msg("Shared samples cleared.")
 
-    def step2_apply_home_offset(self):
-        self.log_msg("[Step2] Apply Home Offset requested.")
+    def step3_apply_home_offset(self):
+        self.log_msg("[Step3] Apply Home Offset requested.")
         if not self.robot:
             self.log_msg("[ERROR] Robot is not connected!")
             return
@@ -4285,7 +4141,6 @@ class UnifiedCalibrationApp(QWidget):
         try:
             result_path = self.get_latest_result_path()
             baseline_path = self.get_home_reset_path_for_result(result_path)
-            arm = "both"
 
             compare_summary = self.format_home_offset_compare_summary(result_path, baseline_path)
 
@@ -4298,7 +4153,6 @@ class UnifiedCalibrationApp(QWidget):
                 parent=self,
                 result_path=result_path,
                 baseline_path=baseline_path,
-                arm=arm,
                 include_head=self.include_head_motion,
                 compare_summary=compare_summary
             )
@@ -4310,8 +4164,8 @@ class UnifiedCalibrationApp(QWidget):
             QMessageBox.critical(self, "Apply Home Offset Error", str(e))
             self.log_msg(f"Apply home offset failed: {e}")
 
-    def step2_check_calibration_state(self):
-        self.log_msg("[Step2] Check Calibration State requested.")
+    def step3_check_calibration_state(self):
+        self.log_msg("[Step3] Check Calibration State requested.")
         if not self.robot:
             self.log_msg("[ERROR] Robot is not connected!")
             return
@@ -4320,7 +4174,6 @@ class UnifiedCalibrationApp(QWidget):
         dialog.exec()
 
     def update_applied_offset_label(self):
-        self.ready_done_joint = False
         if not hasattr(self, 'tbl_offset_monitor') or not hasattr(self, 'btn_joint_apply'):
             return
 
@@ -4381,12 +4234,12 @@ class UnifiedCalibrationApp(QWidget):
         if hasattr(self, 'stop_event_mc') and self.stop_event_mc:
             self.stop_event_mc.set()
 
-        # 2. Stop Step 2 auto collection/motion
+        # 2. Stop Step 3 auto collection/motion
         if self.auto_motion_running or self.auto_motion_thread is not None:
             self.request_stop_all_auto_motion()
             self.auto_save_current_dataset()
         else:
-            # If not running Step 2 auto motion, we still want to make sure
+            # If not running Step 3 auto motion, we still want to make sure
             # any robot motion is cancelled if robot is connected.
             if self.robot:
                 self.log_msg("[STOP] Sending cancel_control to robot!")
@@ -4457,7 +4310,7 @@ class UnifiedCalibrationApp(QWidget):
                         self.txt_bracket_l_pitch.setText(f"{val_left[4]:.2f}")
                         self.txt_bracket_l_yaw.setText(f"{val_left[5]:.2f}")
                         # Sync back to memory configs. camera_config carries its own merged copy
-                        # and is what the Step 1 / Step 2 sequences read, so it has to follow too
+                        # and is what the Step 1 / Step 3 sequences read, so it has to follow too
                         # or a bracket that just changed with the robot version stays stale there.
                         for calibrator in (self.marker_calibrator, self.joint_calibrator):
                             calibrator.markers_config["Tf_to_marker_left"] = val_left
@@ -4533,8 +4386,7 @@ class UnifiedCalibrationApp(QWidget):
         if hasattr(self, 'btn_full_auto_start'):
             self.btn_full_auto_start.setEnabled(enabled)
             self.btn_step1_auto.setEnabled(enabled)
-        self.btn_joint_ready.setEnabled(enabled)
-        self.btn_joint_start.setEnabled(enabled)
+        self.perf_check_panel.setEnabled(enabled)
         self.btn_joint_apply.setEnabled(enabled)
         if hasattr(self, 'btn_joint_clear'):
             self.btn_joint_clear.setEnabled(enabled)
@@ -4556,14 +4408,9 @@ class UnifiedCalibrationApp(QWidget):
             self.txt_bracket_r_pitch.setEnabled(enabled)
             self.txt_bracket_r_yaw.setEnabled(enabled)
 
-        self.btn_marker_ready.setEnabled(enabled)
-        self.btn_marker_start.setEnabled(enabled)
-        if hasattr(self, 'btn_marker_result'):
-            self.btn_marker_result.setEnabled(enabled)
-
-        if hasattr(self, 'btn_step2_calculate') and self.btn_step2_calculate is not None:
+        if hasattr(self, 'btn_step3_calculate') and self.btn_step3_calculate is not None:
             is_calculating = hasattr(self, 'calc_worker') and self.calc_worker is not None and self.calc_worker.isRunning()
-            self.btn_step2_calculate.setEnabled(enabled and not is_calculating)
+            self.btn_step3_calculate.setEnabled(enabled and not is_calculating)
 
         self.btn_int_capture.setEnabled(enabled)
         self.btn_int_calibrate.setEnabled(enabled)
@@ -4571,10 +4418,10 @@ class UnifiedCalibrationApp(QWidget):
 
         if hasattr(self, 'chk_servo_head'):
             self.chk_servo_head.setEnabled(enabled)
-        if hasattr(self, 'btn_step1_5_ready'):
-            self.btn_step1_5_ready.setEnabled(enabled)
-        if hasattr(self, 'btn_step1_5_start'):
-            self.btn_step1_5_start.setEnabled(enabled)
+        if hasattr(self, 'btn_step2_ready'):
+            self.btn_step2_ready.setEnabled(enabled)
+        if hasattr(self, 'btn_step2_start'):
+            self.btn_step2_start.setEnabled(enabled)
 
         self.btn_connect.setEnabled(enabled)
         self.model_input.setEnabled(enabled)
@@ -4582,38 +4429,22 @@ class UnifiedCalibrationApp(QWidget):
         # these tabs is already disabled individually above, and idle_core_action rejects
         # a second start anyway. Disabling the whole widget only trapped the operator on
         # whichever tab started the run.
-        self.arm_sel.setEnabled(enabled)
-        self.joint_mode_sel.setEnabled(enabled)
-        if hasattr(self, 'marker_axis_sel'):
-            self.marker_axis_sel.setEnabled(enabled)
         if hasattr(self, 'btn_camera_feed'):
             self.btn_camera_feed.setEnabled(True) # Keep camera feed button enabled always!
 
     def on_action_finished(self):
         self.set_controls_enabled(True)
 
-    def on_move_ready_joint_finished(self, success, error=""):
-        self.ready_done_joint = success
-        if not success:
-            self.log_msg(f"[ERROR] Joint ready pose failed: {error}")
-        self.on_action_finished()
-
-    def on_move_ready_marker_finished(self, success, error=""):
-        self.ready_done_marker = success
-        if not success:
-            self.log_msg(f"[ERROR] Marker ready pose failed: {error}")
-        self.on_action_finished()
-
     def get_robot_version(self) -> str:
         return str(getattr(self, "robot_version", "1.2"))
 
-    def step2_wrist_diversity(self):
-        """Extra Step 2 wrist poses (head robots only, setting.yaml step2.wrist_diversity_poses)."""
+    def step3_wrist_diversity(self):
+        """Extra Step 3 wrist poses (head robots only, setting.yaml step3.wrist_diversity_poses)."""
         if not self.include_head_motion:
             return []
-        steps, enabled = load_step2_wrist_diversity(self.get_robot_version())
+        steps, enabled = load_step3_wrist_diversity(self.get_robot_version())
         if enabled:
-            self.log_msg(f"[INFO] Step 2 wrist-diversity poses: {len(steps)} (v{self.get_robot_version()}).")
+            self.log_msg(f"[INFO] Step 3 wrist-diversity poses: {len(steps)} (v{self.get_robot_version()}).")
         return steps
 
     @idle_core_action
@@ -4655,8 +4486,6 @@ class UnifiedCalibrationApp(QWidget):
             msg_box.setDefaultButton(QMessageBox.Ok)
             msg_box.exec()
         else:
-            self.ready_done_joint = True
-            self.ready_done_marker = True
             msg_box = QMessageBox(self)
             msg_box.setIcon(QMessageBox.Information)
             msg_box.setWindowTitle("Movement Complete")
@@ -4717,7 +4546,6 @@ class UnifiedCalibrationApp(QWidget):
                 self,
                 result_path,
                 baseline_path,
-                "both",
                 include_head=True
             )
             self.apply_offset_dialog.show()
@@ -4752,15 +4580,17 @@ class UnifiedCalibrationApp(QWidget):
 
             # Text
             msg_label = QLabel(msg)
-            msg_label.setStyleSheet("font-size: 14px; color: white;")
+            msg_label.setStyleSheet(f"font-size: 14px; color: {color('text.strong')};")
             layout.addWidget(msg_label)
 
             # Buttons
             btn_layout = QHBoxLayout()
             btn_ok = QPushButton(tr("common.apply"))
-            btn_ok.setStyleSheet("background-color: #d32f2f; color: white; font-weight: bold; padding: 5px;")
+            btn_ok.setStyleSheet("font-weight: bold; padding: 5px;")
+            set_role(btn_ok, variant="danger")
             btn_cancel = QPushButton(tr("common.cancel"))
-            btn_cancel.setStyleSheet("background-color: #555; color: white; padding: 5px;")
+            btn_cancel.setStyleSheet("padding: 5px;")
+            set_role(btn_cancel, variant="neutral")
 
             btn_ok.clicked.connect(dialog.accept)
             btn_cancel.clicked.connect(dialog.reject)
@@ -4888,18 +4718,18 @@ class UnifiedCalibrationApp(QWidget):
     def start_full_auto(self, step1_only=False):
         try:
             head_options = {
-                "pan_range_deg": float(self.step1_5_pan_range.text()),
-                "tilt_range_deg": float(self.step1_5_tilt_range.text()),
-                "num_steps": int(self.step1_5_num_steps.text()),
+                "pan_range_deg": float(self.step2_pan_range.text()),
+                "tilt_range_deg": float(self.step2_tilt_range.text()),
+                "num_steps": int(self.step2_num_steps.text()),
             } if not step1_only else {}
             if not step1_only:
-                self.auto_config.angle_step_deg = float(self.step2_angle_step.text())
-                self.auto_config.position_step_m = float(self.step2_pos_step.text())
-                self.auto_config.step_x_m = float(self.step2_step_x.text())
-                self.auto_config.max_x = float(self.step2_max_x.text())
+                self.auto_config.angle_step_deg = float(self.step3_angle_step.text())
+                self.auto_config.position_step_m = float(self.step3_pos_step.text())
+                self.auto_config.step_x_m = float(self.step3_step_x.text())
+                self.auto_config.max_x = float(self.step3_max_x.text())
                 self.auto_config.max_loops = 1
         except ValueError:
-            self.log_msg("[ERROR] Invalid sequence parameters. Check Head Sweep and Step 2 inputs.")
+            self.log_msg("[ERROR] Invalid sequence parameters. Check Head Sweep and Step 3 inputs.")
             return False
         self.joint_offsets = {
             "left": {"wrist_pitch": 0.0, "wrist_roll": 0.0, "wrist_yaw2": 0.0, "elbow": 0.0},
@@ -4960,7 +4790,7 @@ class UnifiedCalibrationApp(QWidget):
         options = {"save_debug": self.chk_save_debug.isChecked()}
         sequence = "step1" if step1_only else "full"
         if not step1_only:
-            options = {"step1": options, "step1_5": head_options}
+            options = {"step1": options, "step2": head_options}
         self.active_worker = FullAutoWorker(self.core, sequence, options)
 
 
@@ -5038,7 +4868,7 @@ class UnifiedCalibrationApp(QWidget):
             self.update_applied_offset_label()
             self.log_msg(f"[INFO] Full Auto: Staged joint offsets for {arm_side.upper()} Arm - Joint 5: {bracket_res['opt_delta_5']:.4f}°, Joint 6: {bracket_res['opt_delta_6']:.4f}°")
 
-        if 'plot_path_combined' in bracket_res and bracket_res.get('pass_idx', 1) == 2:
+        if 'plot_path_combined' in bracket_res and bracket_res.get('pass_idx', 1) == bracket_res.get('last_pass', 2):
             self.add_and_show_plot(f"[{arm_side.upper()}] FullAuto - Marker Bracket", bracket_res['plot_path_combined'])
 
         self.log_msg(f"[INFO] Full Auto: Finished bracket calibration for {arm_side.upper()} arm. Values staged in UI (click APPLY BRACKETS to save).")
@@ -5069,7 +4899,7 @@ class UnifiedCalibrationApp(QWidget):
 
         self.log_msg(f"[INFO] Full Auto: Finished joint calibration for {arm_side.upper()} {mode}. Staged: {recommended:.4f}° (click APPLY OFFSET to save).")
 
-        if 'plot_path_combined' in joint_res and joint_res.get('pass_idx', 1) == 2:
+        if 'plot_path_combined' in joint_res and joint_res.get('pass_idx', 1) == joint_res.get('last_pass', 2):
             self.add_and_show_plot(f"[{arm_side.upper()}] FullAuto Joint - {mode}", joint_res['plot_path_combined'])
 
         if hasattr(self, 'stop_event_mc'):
@@ -5078,476 +4908,45 @@ class UnifiedCalibrationApp(QWidget):
         # 탭 상태에 맞춰 타이머 활성화
         self.on_left_tab_changed(self.left_tabs.currentIndex())
 
-    # --- Joint Calibration Workflows ---
     @idle_core_action
-    def move_to_ready_pose_joint(self):
-        if not self.robot and not self.ui_only:
-            self.log_msg("[ERROR] Robot is not connected!")
-            return
-
-
-        mode = self.get_selected_joint_mode()
-
-        self.set_controls_enabled(False)
-        if self.poll_timer.isActive(): self.poll_timer.stop()
-        self.joint_calibrator.stop_requested = False
-        self.marker_calibrator.stop_requested = False
-        self.ready_worker = MoveToReadyWorker(self._sync_core_state(), self.arm_side, mode)
-        self.ready_worker.log_signal.connect(self.log_msg)
-        self.ready_worker.finished_signal.connect(self.on_move_ready_joint_finished)
-        self.ready_worker.start()
-
-    @idle_core_action
-    def start_calibration_joint(self):
-        if not self.ready_done_joint:
-            msg_box = QMessageBox(self)
-            msg_box.setIcon(QMessageBox.Warning)
-            msg_box.setWindowTitle("Prerequisite Check")
-            msg_box.setText("Please move the robot to the Ready pose first by clicking 'MOVE TO READY'!")
-            msg_box.setStandardButtons(QMessageBox.Ok)
-            msg_box.exec()
-            return
-
+    def start_performance_check(self, arms, cells):
         if not self.robot:
             self.log_msg("[ERROR] Robot is not connected!")
             return
-
-        self.clear_old_plots()
-
-        mode = self.get_selected_joint_mode()
-        if mode == "wrist_pitch_v13" and not self.wrist_roll_calibrated.get(self.arm_side, False):
-            reply = QMessageBox.warning(
-                self,
-                "Calibration Sequence Warning",
-                "Wrist Roll (Joint 6) has not been calibrated yet.\n"
-                "It is highly recommended to calibrate Joint 6 (wrist_roll_v13) first.\n"
-                "Do you want to proceed anyway?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No
-            )
-            if reply == QMessageBox.No:
-                return
-
-        offset_key = self.get_offset_key_for_mode(mode)
-        self.original_joint_offset = self.joint_offsets[self.arm_side].get(offset_key, 0.0)
         self.set_controls_enabled(False)
         if self.poll_timer.isActive():
             self.poll_timer.stop()
-
         self.joint_calibrator.stop_requested = False
         self.marker_calibrator.stop_requested = False
-        self.log_text.clear()
-        self.log_msg(f"[INFO] Starting Joint Sweep: {mode.upper()}")
-        if getattr(self.core.observer, 'sim', False):
-            sim_model = getattr(self.core.observer, 'simulation_model', None)
-            if sim_model and hasattr(sim_model, 'config'):
-                sim_gt = sim_model.config.get('offsets', {}).get(self.arm_side, {})
-                is_v13 = self.get_robot_version() == "1.3"
-                j_gt = {
-                    "wrist_roll_v13": sim_gt.get("joint6", 0.0),
-                    "wrist_yaw2": sim_gt.get("joint6", 0.0),
-                    "wrist_pitch_v13": sim_gt.get("joint5_v13", 0.0),
-                    "wrist_pitch": sim_gt.get("joint5_v12", 0.0),
-                    "elbow": sim_gt.get("joint3", 0.0)
-                }
-                gt_val = j_gt.get(mode, 0.0)
-                self.log_msg(f"[SIM GT] Simulated Target Joint Offset: {gt_val:+.2f}°")
+        self.log_msg(f"\n[Check] Performance check started: arms={arms}, items={sorted(cells)}. Results are not applied.")
+        self.perf_check_worker = PerformanceCheckWorker(self._sync_core_state(), arms, cells,
+                                                        save_debug=self.chk_save_debug.isChecked())
+        self.perf_check_worker.finished_signal.connect(self.on_performance_check_finished)
+        self.perf_check_worker.start()
 
-        curr_offset = self.joint_offsets[self.arm_side].get(offset_key, 0.0)
-        sweep_time = 20.0 if mode in ["elbow", "wrist_yaw2", "wrist_roll_v13"] else 15.0
-        self.active_worker = JointCalibrationWorker(
-            self._sync_core_state(), self.arm_side, mode,
-            ui_only=self.ui_only,
-            current_offset_deg=curr_offset,
-            sweep_duration=sweep_time,
-            save_debug=self.chk_save_debug.isChecked()
-        )
-        self.active_worker.log_signal.connect(self.log_msg)
-        self.active_worker.status_signal.connect(self.update_marker_indicator)
-        self.active_worker.finished_signal.connect(self.on_calibration_finished_joint)
-        self.active_worker.start()
-
-    def on_calibration_finished_joint(self, res):
-        if not res:
-            self.on_action_finished()
-            return
-
-        mode = res['mode']
-        recommended = res.get('recommended_joint_offset', res['optimal_offset'])
-        self.recommended_joint_offset = recommended
-        self.finalize_joint_calibration_run(mode, res, converged=res.get('converged', True))
-
-    def finalize_joint_calibration_run(self, mode, res, converged=True):
+    def on_performance_check_finished(self, success, error, results):
         self.on_action_finished()
-        self.joint_sweep_data = res
-
-        # Update Plot viewer if plots exist
-        if 'plot_path_combined' in res and os.path.exists(res['plot_path_combined']):
-            self.add_and_show_plot(f"[{self.arm_side.upper()}] Joint - {mode}", res['plot_path_combined'])
-
-        # Update UI bracket design text fields if new values are calibrated
-        if 'x_cal' in res and not np.isnan(res['x_cal']):
-            arm = self.arm_side
-            x_val, y_val, z_val = res['x_cal'], res['y_cal'], res['z_cal']
-            r_val, p_val, yaw_val = res.get('roll_cal', float('nan')), res.get('pitch_cal', float('nan')), res.get('yaw_cal', float('nan'))
-            if arm == "left":
-                self.txt_bracket_l_x.setText(f"{x_val:.5f}")
-                self.txt_bracket_l_y.setText(f"{y_val:.5f}")
-                self.txt_bracket_l_z.setText(f"{z_val:.5f}")
-                if not np.isnan(r_val):
-                    self.txt_bracket_l_roll.setText(f"{r_val:.2f}")
-                    self.txt_bracket_l_pitch.setText(f"{p_val:.2f}")
-                    self.txt_bracket_l_yaw.setText(f"{yaw_val:.2f}")
+        self.log_msg("\n" + "=" * 50 + "\n       PERFORMANCE CHECK (not applied)\n" + "=" * 50)
+        for item in results:
+            res = item.get("result")
+            if res is None:
+                continue
+            tag = f"[{item['arm'].upper()}] {item['joint']}"
+            if item["joint"] == "marker":
+                line = (f"{tag}: bracket x/y/z {res['x_e']:.2f}/{res['y_e']:.2f}/{res['z_e']:.2f} mm, "
+                        f"r/p/y {res['roll_e']:.2f}/{res['pitch_e']:.2f}/{res['yaw_e']:.2f} deg, "
+                        f"RMSE J6/J5 {res['rmse_6']:.3f}/{res['rmse_5']:.3f} mm")
+                if "opt_delta_5" in res:
+                    line += f", J5 {res['opt_delta_5']:+.3f} deg, J6 {res['opt_delta_6']:+.3f} deg"
             else:
-                self.txt_bracket_r_x.setText(f"{x_val:.5f}")
-                self.txt_bracket_r_y.setText(f"{y_val:.5f}")
-                self.txt_bracket_r_z.setText(f"{z_val:.5f}")
-                if not np.isnan(r_val):
-                    self.txt_bracket_r_roll.setText(f"{r_val:.2f}")
-                    self.txt_bracket_r_pitch.setText(f"{p_val:.2f}")
-                    self.txt_bracket_r_yaw.setText(f"{yaw_val:.2f}")
-            if not np.isnan(r_val):
-                self.log_msg(f"[INFO] Staged calibrated nominal marker values in UI for {arm} arm: X={x_val:.5f}, Y={y_val:.5f}, Z={z_val:.5f}, R={r_val:.2f}, P={p_val:.2f}, Y={yaw_val:.2f}")
-            else:
-                self.log_msg(f"[INFO] Staged calibrated nominal marker values in UI for {arm} arm: X={x_val:.5f}, Y={y_val:.5f}, Z={z_val:.5f}")
-
-        if mode in ("wrist_roll_v13", "wrist_yaw2"):
-            joint_key = "joint6"
-            if converged:
-                self.wrist_roll_calibrated[self.arm_side] = True
-        elif mode in ("wrist_pitch_v13", "wrist_pitch"):
-            joint_key = "joint5"
-        else:
-            joint_key = "joint3"
-        self.joint_offsets_store[self.arm_side][joint_key] = float(self.recommended_joint_offset)
-
-        # Revert active offsets to nominal original values in model (until user clicks APPLY)
-        offset_key = self.get_offset_key_for_mode(mode)
-        self.joint_offsets[self.arm_side][offset_key] = self.original_joint_offset
-        self.joint_calibrator.joint_offsets[self.arm_side][offset_key] = self.original_joint_offset
-        self.marker_calibrator.joint_offsets[self.arm_side][offset_key] = self.original_joint_offset
-        self.update_applied_offset_label()
-
-        self.log_msg(f"\n" + "="*50)
-        if converged:
-            self.log_msg(f"   [SUCCESS] 3-STEP POLARITY CALIBRATION CONVERGED SUCCESSFULLY!")
-        else:
-            self.log_msg(f"   [INFO] 3-STEP CALIBRATION COMPLETED")
-        self.log_msg(f"   * Recommended Absolute Offset : {self.recommended_joint_offset:.4f}°")
-        self.log_msg(f"   * Current Active Offset       : {self.original_joint_offset:.4f}° (REVERTED)")
-        self.log_msg(f"   --> Click 'APPLY OFFSET' on the UI panel to apply this new calibration.")
-        self.log_msg("="*50 + "\n")
-
-        self.show_result_joint()
-
-    def show_result_joint(self):
-        self.log_msg("\n" + "="*50)
-        self.log_msg("       JOINT CALIBRATION ESTIMATED RESULTS")
-        self.log_msg("="*50)
-
-        if not self.joint_sweep_data:
-            self.log_msg("\n[ERROR] No joint sweep data loaded! Perform a sweep first.")
-            return
-
-        mode = self.joint_sweep_data['mode']
-        self.log_msg(f"\n[1] Calibration Target: {mode}")
-
-        recommended = self.joint_sweep_data.get('recommended_joint_offset', self.joint_sweep_data['optimal_offset'])
-        if mode == "wrist_roll_v13":
-            joint_name = "Joint 6 (Wrist Roll)"
-        elif mode == "wrist_yaw2":
-            joint_name = "Joint 6 (Wrist Yaw 2)"
-        elif mode == "wrist_pitch_v13":
-            joint_name = "Joint 5 (Wrist Pitch)"
-        elif mode == "wrist_pitch":
-            joint_name = "Joint 5 (Wrist Pitch)"
-        else:
-            joint_name = "Joint 3 (Elbow Pitch)"
-        self.log_msg(f"    - Target Swept Joint       : {joint_name}")
-        self.log_msg(f"    - Estimated Optimal Offset : {recommended:.4f} deg")
-
-        self.log_msg("\n[2] Suggested Joint Home Offset update:")
-        self.log_msg(f"  Add offset: {recommended:.4f} deg to calibration config.")
-
-        # display bracket design verification results
-        if mode in ("wrist_pitch_v13", "wrist_roll_v13", "wrist_yaw2"):
-            d = self.joint_sweep_data
-            sweep_axis_label = "Joint 6" if mode in ("wrist_roll_v13", "wrist_yaw2") else "Joint 5"
-            self.log_msg(f"\n[3] Bracket Design Verification (Based on {sweep_axis_label} Axis)")
-            perp_b = d.get('perp_dist_before', float('nan'))
-            perp_a = d.get('perp_dist_after',  float('nan'))
-            self.log_msg(f"    - c_B ~ {sweep_axis_label} axis perp. dist (before) : {perp_b:.4f} mm")
-            self.log_msg(f"    - c_B ~ {sweep_axis_label} axis perp. dist (after)  : {perp_a:.4f} mm")
-            r_A = d.get('r_A', float('nan'))
-            axial  = d.get('axial_offset_mm',   float('nan'))
-            lateral = d.get('lateral_offset_mm', float('nan'))
-            self.log_msg(f"    - Sweep A fitting radius (r_A, lateral marker offset) : {r_A:.3f} mm")
-            self.log_msg(f"    - Axial marker offset (c_B along {sweep_axis_label} axis)  : {axial:.3f} mm")
-            self.log_msg(f"    - Lateral marker offset (c_B perp {sweep_axis_label} axis)  : {lateral:.3f} mm")
-            axis_dir = "Z" if mode == "wrist_yaw2" else ("X" if mode == "wrist_roll_v13" else "Y")
-            self.log_msg(f"    * Design Reference Offset Axis: {axis_dir}-axis")
-
-        self.log_msg("="*50)
-
-
-    # --- Marker Bracket Calibration Workflows ---
-    @idle_core_action
-    def move_to_ready_pose_marker(self):
-        if not self.robot and not self.ui_only:
-            self.log_msg("[ERROR] Robot is not connected!")
-            return
-
-
-        self.set_controls_enabled(False)
-        if self.poll_timer.isActive(): self.poll_timer.stop()
-        self.joint_calibrator.stop_requested = False
-        self.marker_calibrator.stop_requested = False
-        self.ready_worker = MoveToReadyWorker(self._sync_core_state(), self.arm_side)
-        self.ready_worker.log_signal.connect(self.log_msg)
-        self.ready_worker.finished_signal.connect(self.on_move_ready_marker_finished)
-        self.ready_worker.start()
-
-    # Move to Center is removed as it is no longer needed
-
-    @idle_core_action
-    def start_calibration_marker(self):
-        # 1. Prerequisite: Joint 6 calibrated first. 2026-09-15: warn + confirm instead of blocking,
-        # so the bracket sweeps can be run on their own (e.g. to check bracket geometry).
-        if not self.wrist_roll_calibrated.get(self.arm_side, False):
-            msg_box = QMessageBox(self)
-            msg_box.setIcon(QMessageBox.Warning)
-            msg_box.setWindowTitle("Prerequisite Warning")
-            msg_box.setText(
-                "Joint 6 (Wrist Roll / Wrist Yaw 2) has not been calibrated in this session.\n\n"
-                "The bracket sweeps still run, but the bracket pose is computed against the current "
-                "Joint 6 value, so an uncalibrated Joint 6 shows up as bracket yaw/roll error.\n\n"
-                "Run the bracket calibration anyway?"
-            )
-            msg_box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
-            msg_box.setDefaultButton(QMessageBox.No)
-            if msg_box.exec() != QMessageBox.Yes:
-                return
-            self.log_msg("[WARN] Marker bracket calibration started without a calibrated Joint 6 (user confirmed).")
-
-        # 2. Prerequisite Check: Move to Ready Pose first
-        if not self.ready_done_marker:
-            msg_box = QMessageBox(self)
-            msg_box.setIcon(QMessageBox.Warning)
-            msg_box.setWindowTitle("Prerequisite Check")
-            msg_box.setText("Please move the robot to the Ready pose first by clicking 'MOVE TO READY'!")
-            msg_box.setStandardButtons(QMessageBox.Ok)
-            msg_box.exec()
-            return
-
-        if not self.robot:
-            self.log_msg("[ERROR] Robot is not connected!")
-            return
-
-        self.clear_old_plots()
-
-        # use_head = self.cb_head_tracking.isChecked()
-        use_head = False
-        self.set_controls_enabled(False)
-        if self.poll_timer.isActive():
-            self.poll_timer.stop()
-
-        self.joint_calibrator.stop_requested = False
-        self.marker_calibrator.stop_requested = False
-        self.log_text.clear()
-        self.log_msg(f"[INFO] Starting Unified Marker Sweep (Axis 6 & 5) (Head Tracking: {use_head})")
-        if getattr(self.core.observer, 'sim', False):
-            sim_model = getattr(self.core.observer, 'simulation_model', None)
-            if sim_model and hasattr(sim_model, 'config'):
-                sim_gt = sim_model.config.get('offsets', {}).get(self.arm_side, {})
-                pos_gt = [x * 1000.0 for x in sim_gt.get("bracket_pos", [0, 0, 0])]
-                rpy_gt = sim_gt.get("bracket_rpy", [0, 0, 0])
-                self.log_msg(f"[SIM GT] Simulated Bracket Offset (Tf_to_marker):")
-                self.log_msg(f"  * Pos: X: {pos_gt[0]:+.1f}, Y: {pos_gt[1]:+.1f}, Z: {pos_gt[2]:+.1f} mm")
-                self.log_msg(f"  * Rot: R: {rpy_gt[0]:+.2f}, P: {rpy_gt[1]:+.2f}, Y: {rpy_gt[2]:+.2f} deg")
-
-        try:
-            tolerance = float(self.tolerance_input.text())
-        except ValueError:
-            tolerance = 0.5
-        self.active_worker = MarkerCalibrationWorker(
-            self._sync_core_state(), self.arm_side,
-            use_head_tracking=use_head, tolerance=tolerance,
-            save_debug=self.chk_save_debug.isChecked()
-        )
-        self.active_worker.log_signal.connect(self.log_msg)
-        self.active_worker.status_signal.connect(self.update_marker_indicator)
-        self.active_worker.finished_signal.connect(self.on_calibration_finished_marker)
-        self.active_worker.start()
-
-    def on_calibration_finished_marker(self, res):
-        self.on_action_finished()
-
-        if res:
-            self.marker_data_unified = res
-            self.marker_data_5 = res['res_5']
-            self.marker_data_6 = res['res_6']
-            self.marker_data_4 = res.get('res_4', None)
-
-            # Stage Joint 5 and Joint 6 offsets if solved (v1.3)
-            if 'opt_delta_5' in res:
-                self.joint_offsets_store[self.arm_side]["joint5"] = float(res['opt_delta_5'])
-                self.joint_offsets_store[self.arm_side]["joint6"] = float(res['opt_delta_6'])
-                self.update_applied_offset_label()
-                self.log_msg(f"[INFO] Staged joint offsets for {self.arm_side.upper()} Arm - Joint 5: {res['opt_delta_5']:.4f}°, Joint 6: {res['opt_delta_6']:.4f}°")
-
-            # Update UI bracket design text fields
-            arm_side = self.arm_side
-            x_m, y_m, z_m = res['x_e']/1000.0, res['y_e']/1000.0, res['z_e']/1000.0
-            if arm_side == "left":
-                self.txt_bracket_l_x.setText(f"{x_m:.5f}")
-                self.txt_bracket_l_y.setText(f"{y_m:.5f}")
-                self.txt_bracket_l_z.setText(f"{z_m:.5f}")
-                self.txt_bracket_l_roll.setText(f"{res['roll_e']:.2f}")
-                self.txt_bracket_l_pitch.setText(f"{res['pitch_e']:.2f}")
-                self.txt_bracket_l_yaw.setText(f"{res['yaw_e']:.2f}")
-            else:
-                self.txt_bracket_r_x.setText(f"{x_m:.5f}")
-                self.txt_bracket_r_y.setText(f"{y_m:.5f}")
-                self.txt_bracket_r_z.setText(f"{z_m:.5f}")
-                self.txt_bracket_r_roll.setText(f"{res['roll_e']:.2f}")
-                self.txt_bracket_r_pitch.setText(f"{res['pitch_e']:.2f}")
-                self.txt_bracket_r_yaw.setText(f"{res['yaw_e']:.2f}")
-
-            # Sync to memory configs
-            new_vals = [x_m, y_m, z_m, res['roll_e'], res['pitch_e'], res['yaw_e']]
-            key = f"Tf_to_marker_{arm_side}"
-            self.marker_calibrator.camera_config[key] = new_vals
-            self.joint_calibrator.camera_config[key] = new_vals
-            self.log_msg(f"[INFO] Staged calibrated nominal marker values in UI for {arm_side} arm. (Click APPLY BRACKETS to save)")
-
-            if 'plot_path_combined' in res and os.path.exists(res['plot_path_combined']):
-                self.add_and_show_plot(f"[{self.arm_side.upper()}] Marker Bracket", res['plot_path_combined'])
-            self.show_unified_result_marker_direct(res)
-        else:
-            self.log_msg("[ERROR] Marker sweep failed.")
-
-    def show_unified_result_marker_direct(self, res):
-        self.log_msg("\n" + "="*50)
-        self.log_msg("       UNIFIED BRACKET CALIBRATION RESULTS")
-        self.log_msg("="*50)
-
-        self.log_msg("\n[1] Cartesian Offset (EE Link Frame)")
-        self.log_msg(f"    - X-Offset: {res['x_e']:.2f} mm")
-        self.log_msg(f"    - Y-Offset: {res['y_e']:.2f} mm")
-        self.log_msg(f"    - Z-Offset: {res['z_e']:.2f} mm")
-        r4_str = f", R4: {res['radius_4']:.2f} mm" if res.get('radius_4', 0.0) > 0.0 else ""
-        self.log_msg(f"       * (L_5_ee: {res['L_5_ee']:.1f} mm, R6: {res['radius_6']:.2f} mm, R5: {res['radius_5']:.2f} mm{r4_str})")
-        if 'opt_delta_5' in res:
-            self.log_msg(f"    - Opt Delta 5: {res['opt_delta_5']:.3f} deg")
-            self.log_msg(f"    - Opt Delta 6: {res['opt_delta_6']:.3f} deg")
-            self.log_msg(f"    - Min Circle Fitting Radius: {res['min_radius']:.2f} mm")
-
-        self.log_msg("\n[2] Angular Misalignment (EE Link Frame)")
-        self.log_msg(f"    - Roll : {res['roll_e']:.2f} deg")
-        self.log_msg(f"    - Pitch: {res['pitch_e']:.2f} deg")
-        self.log_msg(f"    - Yaw  : {res['yaw_e']:.2f} deg")
-
-        self.log_msg("\n[3] setting.yaml Config Update values:")
-        x_m, y_m, z_m = res['x_e']/1000.0, res['y_e']/1000.0, res['z_e']/1000.0
-
-        if self.arm_side == "left":
-            self.log_msg(f"  Tf_to_marker_left:  [{x_m:.4f}, {y_m:.4f}, {z_m:.4f}, {res['roll_e']:.2f}, {res['pitch_e']:.2f}, {res['yaw_e']:.2f}]")
-        else:
-            self.log_msg(f"  Tf_to_marker_right: [{x_m:.4f}, {y_m:.4f}, {z_m:.4f}, {res['roll_e']:.2f}, {res['pitch_e']:.2f}, {res['yaw_e']:.2f}]")
-
-        self.log_msg(f"\n[4] Confidence Metrics:")
-        self.log_msg(f"    - Orthogonality Error  : {res['ortho_err']:.3f} deg")
-
-        rmse_warn = res['rmse_6'] > 0.5 or res['rmse_5'] > 0.5 or res.get('rmse_4', 0.0) > 0.5
-        if rmse_warn:
-            self.log_msg("\n" + "!"*60)
-            self.log_msg(" [WARNING] Fitting RMSE exceeds 0.5 mm!")
-            self.log_msg("  The marker coordinates may have high noise. Check hardware.")
-            self.log_msg("!"*60)
-        self.log_msg("="*50)
-
-    def show_unified_result_marker(self):
-        self.log_msg("\n" + "="*50)
-        self.log_msg("       UNIFIED BRACKET CALIBRATION RESULTS")
-        self.log_msg("="*50)
-
-        if not self.marker_data_5 or not self.marker_data_6:
-            self.log_msg("\n[ERROR] Missing dataset!")
-            if not self.marker_data_6: self.log_msg(" -> Axis 6 Sweep (Yaw) data is missing.")
-            if not self.marker_data_5: self.log_msg(" -> Axis 5 Sweep (Pitch) data is missing.")
-            return
-
-        try:
-            try:
-                tolerance = float(self.tolerance_input.text())
-            except ValueError:
-                tolerance = 0.5
-            marker_data_4_val = getattr(self, 'marker_data_4', None)
-            res = self.marker_calibrator.compute_unified_bracket_calibration(
-                self.marker_data_5, self.marker_data_6, self.arm_side, tolerance=tolerance, marker_data_4=marker_data_4_val, calib_roll_deg=0.0, calib_pitch_deg=0.0
-            )
-
-            self.log_msg("\n[1] Cartesian Offset (EE Link Frame)")
-            self.log_msg(f"    - X-Offset: {res['x_e']:.2f} mm")
-            self.log_msg(f"    - Y-Offset: {res['y_e']:.2f} mm")
-            self.log_msg(f"    - Z-Offset: {res['z_e']:.2f} mm")
-            r4_str = f", R4: {res['radius_4']:.2f} mm" if res.get('radius_4', 0.0) > 0.0 else ""
-            self.log_msg(f"       * (L_5_ee: {res['L_5_ee']:.1f} mm, R6: {res['radius_6']:.2f} mm, R5: {res['radius_5']:.2f} mm{r4_str})")
-            if 'opt_delta_5' in res:
-                self.log_msg(f"    - Opt Delta 5 (joint 5 offset): {res['opt_delta_5']:.3f} deg")
-                self.log_msg(f"    - Opt Delta 6 (joint 6 offset): {res['opt_delta_6']:.3f} deg")
-                self.log_msg(f"    - Min Circle Fitting Radius: {res['min_radius']:.2f} mm")
-
-            self.log_msg("\n[2] Angular Misalignment (EE Link Frame)")
-            self.log_msg(f"    - Roll : {res['roll_e']:.2f} deg")
-            self.log_msg(f"    - Pitch: {res['pitch_e']:.2f} deg")
-            self.log_msg(f"    - Yaw  : {res['yaw_e']:.2f} deg")
-
-            self.log_msg("\n[3] setting.yaml Config Update values:")
-            x_m, y_m, z_m = res['x_e']/1000.0, res['y_e']/1000.0, res['z_e']/1000.0
-
-            if self.arm_side == "left":
-                self.log_msg(f"  Tf_to_marker_left:  [{x_m:.4f}, {y_m:.4f}, {z_m:.4f}, {res['roll_e']:.2f}, {res['pitch_e']:.2f}, {res['yaw_e']:.2f}]")
-            else:
-                self.log_msg(f"  Tf_to_marker_right: [{x_m:.4f}, {y_m:.4f}, {z_m:.4f}, {res['roll_e']:.2f}, {res['pitch_e']:.2f}, {res['yaw_e']:.2f}]")
-
-            # Update UI bracket design text fields
-            arm_side = self.arm_side
-            if arm_side == "left":
-                self.txt_bracket_l_x.setText(f"{x_m:.5f}")
-                self.txt_bracket_l_y.setText(f"{y_m:.5f}")
-                self.txt_bracket_l_z.setText(f"{z_m:.5f}")
-                self.txt_bracket_l_roll.setText(f"{res['roll_e']:.2f}")
-                self.txt_bracket_l_pitch.setText(f"{res['pitch_e']:.2f}")
-                self.txt_bracket_l_yaw.setText(f"{res['yaw_e']:.2f}")
-            else:
-                self.txt_bracket_r_x.setText(f"{x_m:.5f}")
-                self.txt_bracket_r_y.setText(f"{y_m:.5f}")
-                self.txt_bracket_r_z.setText(f"{z_m:.5f}")
-                self.txt_bracket_r_roll.setText(f"{res['roll_e']:.2f}")
-                self.txt_bracket_r_pitch.setText(f"{res['pitch_e']:.2f}")
-                self.txt_bracket_r_yaw.setText(f"{res['yaw_e']:.2f}")
-
-            # Sync to memory configs
-            new_vals = [x_m, y_m, z_m, res['roll_e'], res['pitch_e'], res['yaw_e']]
-            key = f"Tf_to_marker_{arm_side}"
-            self.marker_calibrator.camera_config[key] = new_vals
-            self.joint_calibrator.camera_config[key] = new_vals
-            self.log_msg(f"[INFO] Staged calibrated nominal marker values in UI for {arm_side} arm. (Click APPLY BRACKETS to save)")
-
-            self.log_msg(f"\n[4] Confidence Metrics:")
-            self.log_msg(f"    - Orthogonality Error  : {res['ortho_err']:.3f} deg")
-
-            rmse_warn = res['rmse_6'] > 0.5 or res['rmse_5'] > 0.5 or res.get('rmse_4', 0.0) > 0.5
-            if rmse_warn:
-                self.log_msg("\n" + "!"*60)
-                self.log_msg(" [WARNING] Fitting RMSE exceeds 0.5 mm!")
-                self.log_msg("  The marker coordinates may have high noise. Check hardware.")
-                self.log_msg("!"*60)
-        except Exception as e:
-            self.log_msg(f"[ERROR] Failed to calculate bracket calibration: {e}")
-
-        self.log_msg("="*50)
+                offset = res.get("recommended_joint_offset", res.get("optimal_offset"))
+                line = f"{tag}: offset {offset:+.4f} deg ({'converged' if res.get('converged') else 'NOT converged'})"
+            self.log_msg(line)
+            if res.get("plot_path_combined"):
+                self.add_and_show_plot(f"{tag} Check", res["plot_path_combined"])
+        if not success:
+            self.log_msg(f"[ERROR] Performance check stopped: {error}")
+        self.log_msg("=" * 50)
 
     def open_plot_dialog(self):
         if not hasattr(self, 'plot_dialog') or self.plot_dialog is None:
@@ -5616,45 +5015,7 @@ class UnifiedCalibrationApp(QWidget):
             pix = QPixmap(file_path).scaled(target_w, target_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             self.plot_label_combined.setPixmap(pix)
 
-    # --- Head Control and Manual Operations ---
-    @idle_core_action
-    def move_head_manually(self):
-        if not self.ui_only and not self.robot:
-            self.log_msg("[ERROR] Robot is not connected!")
-            return
-        try:
-            yaw = float(self.txt_head_yaw.text())
-            pitch = float(self.txt_head_pitch.text())
-        except ValueError:
-            QMessageBox.warning(self, "Invalid Inputs", "Head angles must be valid numbers.")
-            return
-
-        self.log_msg(f"[MANUAL HEAD] Commands sent - Yaw: {yaw:.2f}°, Pitch: {pitch:.2f}°")
-        if self.robot is None:
-            self.log_msg("[INFO] Robot is not connected. Head movement skipped.")
-            return
-
-        self.set_controls_enabled(False)
-        if self.poll_timer.isActive(): self.poll_timer.stop()
-        self.joint_calibrator.stop_requested = False
-        self.marker_calibrator.stop_requested = False
-        self.head_worker = ManualHeadWorker(self._sync_core_state(), np.radians(yaw), np.radians(pitch))
-        self.head_worker.log_signal.connect(self.log_msg)
-        self.head_worker.finished_signal.connect(self.on_action_finished)
-        self.head_worker.start()
-
     # --- Camera Intrinsics Calibration Workflows (Tab 3) ---
-    def toggle_intrinsics_monitoring(self, checked):
-        self.monitor_enabled = checked
-        if checked:
-            self.btn_int_monitor.setText("STOP MONITORING")
-            self.btn_int_monitor.setStyleSheet("background-color: #b71c1c; color: white; font-weight: bold;")
-        else:
-            self.btn_int_monitor.setText("ENABLE MONITORING")
-            self.btn_int_monitor.setStyleSheet("background-color: #1e1e1e; color: white;")
-            if hasattr(self, 'lbl_marker_pos'):
-                self.lbl_marker_pos.setText("Position: X: 0.0, Y: 0.0, Z: 0.0 mm")
-
     def update_video_frame(self):
         # Camera 서브탭(Step1 > Camera)이 활성화되어 있거나, Camera Feed 대화상자 또는 마커 미인식 대화상자, 위자드 비디오 슬라이드가 열려있을 때 업데이트
         dialog_visible = hasattr(self, 'feed_dialog') and self.feed_dialog is not None and self.feed_dialog.isVisible()
@@ -5727,7 +5088,13 @@ class UnifiedCalibrationApp(QWidget):
         guide_checked = (hasattr(self, 'chk_int_guide') and self.chk_int_guide.isChecked()) or (hasattr(self, 'wizard_widget') and hasattr(self.wizard_widget, 'chk_int_guide') and self.wizard_widget.chk_int_guide.isChecked())
         if guide_checked and (self.is_intrinsics_subtab_active() or wizard_slide_calib):
             num_steps = len(IntrinsicsCalibrator.CALIB_GUIDELINES)
-            if self.current_guide_idx < num_steps:
+            # The box is drawn only where it also gates the capture (intrinsics_guide_active).
+            if self.intrinsics_guide_active():
+                # Board detection costs a few ms, so the live hint is refreshed a few times a second.
+                if time.monotonic() - self._intrinsics_hint_at >= INTRINSICS_HINT_PERIOD_S:
+                    self._intrinsics_hint_at = time.monotonic()
+                    self.intrinsics_hint = self.core.intrinsics_capture_check(img, self.current_guide_idx)
+                    self.show_intrinsics_hint(self.intrinsics_hint)
                 guideline = IntrinsicsCalibrator.CALIB_GUIDELINES[self.current_guide_idx]
                 h, w = display_img.shape[:2]
                 pts_pixel = np.array(guideline["pts"] * [w, h], dtype=np.int32)
@@ -5739,13 +5106,18 @@ class UnifiedCalibrationApp(QWidget):
 
                 # Draw border poly
                 cv2.polylines(display_img, [pts_pixel], isClosed=True, color=(255, 229, 0), thickness=3)
+                outline = (self.intrinsics_hint or {}).get("outline")
+                if outline is not None:
+                    ok = self.intrinsics_hint["status"] == "ok"
+                    cv2.polylines(display_img, [np.int32(outline)], isClosed=True, thickness=2,
+                                  color=bgr(color("status.success" if ok else "status.warning")))
 
                 # Draw guide labels
                 guide_name = guideline["name"]
                 text_title = f"Guide {self.current_guide_idx + 1}/{num_steps}: {guide_name}"
                 cv2.putText(display_img, text_title, (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2, cv2.LINE_AA)
                 cv2.putText(display_img, "Align checkerboard and press CAPTURE (C)", (30, 95), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
-            else:
+            elif self.current_guide_idx >= num_steps:
                 cv2.putText(display_img, f"All {num_steps} steps captured! Press RUN CALIBRATION", (30, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 0), 2, cv2.LINE_AA)
 
         # Convert to QImage and display
@@ -5774,7 +5146,7 @@ class UnifiedCalibrationApp(QWidget):
             # Centre dot the operator brings the marker to (the teaching guide refers to it).
             painter = QPainter(scaled)
             painter.setRenderHint(QPainter.Antialiasing)
-            painter.setPen(QPen(QColor("#00e5ff"), 2))
+            painter.setPen(QPen(QColor(color("tone.value")), 2))
             centre = scaled.rect().center()
             painter.drawEllipse(centre, 7, 7)
             painter.drawLine(centre.x() - 20, centre.y(), centre.x() - 11, centre.y())
@@ -5800,7 +5172,17 @@ class UnifiedCalibrationApp(QWidget):
         if self.intrinsics_busy:
             return
         if hasattr(self, 'current_frame'):
+            if self.intrinsics_guide_active():
+                hint = self.core.intrinsics_capture_check(self.current_frame, self.current_guide_idx)
+                self.intrinsics_hint = hint
+                if hint["status"] != "ok":
+                    self.show_intrinsics_hint(hint, refused=True)
+                    ratio = "-" if hint["ratio"] is None else f"{hint['ratio']:.2f}"
+                    self.log_msg(f"[INTRINSICS] Capture refused for guide {self.current_guide_idx + 1}: "
+                                 f"board {hint['status']} (size ratio {ratio}).")
+                    return
             self.captured_images.append(self.current_frame.copy())
+            self.intrinsics_hint, self._intrinsics_hint_at = None, 0.0     # the next guide box gets a fresh check
             frames = len(self.captured_images)
             self.lbl_captured.setText(f"Captured Frames: {frames}")
             if hasattr(self, 'wizard_widget') and self.wizard_widget is not None:
@@ -5819,9 +5201,40 @@ class UnifiedCalibrationApp(QWidget):
                 QApplication.processEvents()
                 self.run_intrinsics_calibration()
 
+    def intrinsics_guide_active(self):
+        """The guide box of the screen in use is on, so a capture has to fit it (user, 2026-12-02)."""
+        wizard = getattr(self, 'wizard_widget', None)
+        on_wizard = (wizard is not None and wizard.isVisible()
+                     and wizard.stacked_widget.currentIndex() == wizard.SLIDE_INTRINSICS_CALIB)
+        toggle = wizard.chk_int_guide if on_wizard else getattr(self, 'chk_int_guide', None)
+        return (toggle is not None and toggle.isChecked()
+                and self.current_guide_idx < len(IntrinsicsCalibrator.CALIB_GUIDELINES))
+
+    @staticmethod
+    def intrinsics_hint_text(hint):
+        """(i18n key, kwargs, status role) for a board-size hint."""
+        if hint["status"] == "no_board":
+            return "wizard.st.int_hint_no_board", {}, "warning"
+        if hint["status"] == "ok":
+            return "wizard.st.int_hint_ok", {}, "success"
+        key = "wizard.st.int_hint_far" if hint["status"] == "too_far" else "wizard.st.int_hint_close"
+        return key, {}, "warning"
+
+    def show_intrinsics_hint(self, hint, refused=False):
+        key, kwargs, status = self.intrinsics_hint_text(hint)
+        if refused:
+            key, kwargs, status = "wizard.st.int_refused", {"reason": (key, kwargs)}, "error"
+        if hasattr(self, 'lbl_int_hint'):
+            self.lbl_int_hint.setText(CalibrationWizardWidget.status_text(key, kwargs))
+            set_role(self.lbl_int_hint, status=status)
+        wizard = getattr(self, 'wizard_widget', None)
+        if wizard is not None and hasattr(wizard, 'lbl_int_hint'):
+            wizard.set_status(wizard.lbl_int_hint, key, status, **kwargs)
+
     def reset_intrinsics_captures(self):
         self.captured_images.clear()
         self.current_guide_idx = 0
+        self.intrinsics_hint, self._intrinsics_hint_at = None, 0.0
         self.lbl_captured.setText(f"Captured Frames: 0")
         self.btn_int_save.setEnabled(False)
         self.log_msg("[INTRINSICS] Capture memory cleared.")
@@ -5833,6 +5246,21 @@ class UnifiedCalibrationApp(QWidget):
             num_steps = len(IntrinsicsCalibrator.CALIB_GUIDELINES)
             self.current_guide_idx = min(num_steps, len(self.captured_images))
 
+    def on_checker_size_changed(self, width, height):
+        """Either input (Camera tab, wizard) sets the size for both; a result solved with the old size cannot be saved."""
+        calib = self.intrinsics_calibrator
+        had_result = calib.rms_error > 0.0
+        calib.set_checker_size(width, height)
+        for panel in (self, self.wizard_widget):
+            panel.checker_input.set_values(width, height)
+        self.log_msg(f"[INTRINSICS] Checker size set to {width:.2f} x {height:.2f} mm (width x height).")
+        if had_result:
+            self.btn_int_save.setEnabled(False)
+            frames = len(self.captured_images)
+            self.wizard_widget.set_status(self.wizard_widget.lbl_step1_status,
+                                          "wizard.st.int_ready" if frames >= 16 else "wizard.st.int_need", "idle", frames=frames)
+            self.log_msg("[WARN] The calibration result used the previous checker size and was dropped. Run the calibration again.")
+
     @idle_core_action
     def run_intrinsics_calibration(self):
         if len(self.captured_images) < 16:
@@ -5841,6 +5269,8 @@ class UnifiedCalibrationApp(QWidget):
             return
 
         self.log_msg(f"\n[INTRINSICS] Running calibration on {len(self.captured_images)} images. Please wait...")
+        width, height = self.intrinsics_calibrator.checker_size
+        self.log_msg(f"[INTRINSICS] Checker size used: {width:.2f} x {height:.2f} mm (width x height).")
 
         self._sync_core_state()
         self.intrinsics_worker = SequenceWorker(self.core, "intrinsics", {
@@ -5861,7 +5291,7 @@ class UnifiedCalibrationApp(QWidget):
             self._intrinsics_button_states = {}
         for panel in panels:
             panel.int_busy.setVisible(busy)
-            for name in ("btn_int_capture", "btn_int_calibrate", "btn_int_save", "btn_int_reset"):
+            for name in ("btn_int_capture", "btn_int_calibrate", "btn_int_save", "btn_int_reset", "checker_input"):
                 button = getattr(panel, name)
                 if busy:
                     self._intrinsics_button_states[button] = button.isEnabled()
@@ -5890,21 +5320,30 @@ class UnifiedCalibrationApp(QWidget):
             else:
                 self.log_msg("[INTRINSICS] Cross-Validation: Not enough frames (min 6 frames needed)")
 
+            calib = self.intrinsics_calibrator
+            quality_low = calib.quality_low()
+            if quality_low:
+                self.log_msg(f"[WARN] Intrinsics quality is low: RMS {calib.rms_error:.3f} px (limit {calib.RMS_WARN_PX}), "
+                             f"fx standard error {calib.std_fx:.1f} px (limit {calib.FX_STD_WARN_PX}). "
+                             "Saving is still possible; capturing again is recommended.")
             self.log_msg("[INTRINSICS] Click 'SAVE PARAMETERS' to apply changes.")
             self.btn_int_save.setEnabled(True)
             self.show_intrinsics_verification()
             if hasattr(self, 'wizard_widget') and self.wizard_widget is not None:
                 if hasattr(self.wizard_widget, 'lbl_step1_status') and self.wizard_widget.lbl_step1_status is not None:
-                    self.wizard_widget.set_status(self.wizard_widget.lbl_step1_status, "wizard.st.int_ok",
-                                                  "color: #ff9800; font-weight: bold; font-size: 16px;",
-                                                  rms=f"{self.intrinsics_calibrator.rms_error:.4f}")
+                    if quality_low:
+                        self.wizard_widget.set_status(self.wizard_widget.lbl_step1_status, "wizard.st.int_warn", "error",
+                                                      rms=f"{calib.rms_error:.3f}", fx_std=f"{calib.std_fx:.1f}",
+                                                      rms_limit=calib.RMS_WARN_PX, fx_limit=calib.FX_STD_WARN_PX)
+                    else:
+                        self.wizard_widget.set_status(self.wizard_widget.lbl_step1_status, "wizard.st.int_ok", "warning",
+                                                      rms=f"{self.intrinsics_calibrator.rms_error:.4f}")
         else:
             self.log_msg("[ERROR] Calibration failed. Check images and board settings.")
             QMessageBox.critical(self, "Calibration Failed", "Calibration failed! Check board visibility and image quality.")
             if hasattr(self, 'wizard_widget') and self.wizard_widget is not None:
                 if hasattr(self.wizard_widget, 'lbl_step1_status') and self.wizard_widget.lbl_step1_status is not None:
-                    self.wizard_widget.set_status(self.wizard_widget.lbl_step1_status, "wizard.st.int_failed",
-                                                  "color: #f44336; font-weight: bold; font-size: 16px;")
+                    self.wizard_widget.set_status(self.wizard_widget.lbl_step1_status, "wizard.st.int_failed", "error")
 
     def save_intrinsics_calibration(self):
         if len(self.captured_images) < 16:
@@ -5927,13 +5366,11 @@ class UnifiedCalibrationApp(QWidget):
                 "width": int(self.captured_images[0].shape[1]),
                 "height": int(self.captured_images[0].shape[0])
             }
-            # Working file + this model's store (swapping cameras and coming back picks it up again)
-            # + this unit's own serial file, which is always overwritten: the serial file wins at
-            # the next start, so an old one would undo this calibration (2026-09-30).
+            # The unit's own serial file is the only intrinsics file and is always overwritten, so an
+            # old one cannot undo this calibration at the next start (2026-09-30, 2026-12-01).
             serial = getattr(self.core.observer, 'camera_serial', None) if self.core.observer is not None else None
-            FileStorage.ensure_dir(os.path.dirname(self.output_yaml), exist_ok=True)
-            for path in save_camera_intrinsics(data, family=camera_model or None, serial=serial):
-                self.log_msg(f"[SUCCESS] Intrinsic parameters saved to: {path}")
+            saved_path = save_camera_intrinsics(data, family=camera_model or None, serial=serial)
+            self.log_msg(f"[SUCCESS] Intrinsic parameters saved to: {saved_path}")
 
             # Load what was just saved into the running detector. It used to take effect only on
             # the next start, so calibrating, saving and carrying straight on in the same session
@@ -5954,7 +5391,7 @@ class UnifiedCalibrationApp(QWidget):
             # Show save success message box
             self.show_message_box(
                 tr("dialogs.intrinsics_save_complete.title"),
-                tr("dialogs.intrinsics_save_complete.msg", path=self.output_yaml)
+                tr("dialogs.intrinsics_save_complete.msg", path=saved_path)
             )
         except Exception as e:
             self.log_msg(f"[ERROR] Save failed: {e}")
@@ -5986,12 +5423,13 @@ class UnifiedCalibrationApp(QWidget):
             img_label = QLabel()
             img_label.setPixmap(scaled_pix)
             img_label.setAlignment(Qt.AlignCenter)
-            img_label.setStyleSheet("border: 2px solid #2d2d2d; border-radius: 6px;")
+            img_label.setStyleSheet(f"border: 2px solid {color('surface.divider')}; border-radius: 6px;")
             main_layout.addWidget(img_label)
 
             btn_close = QPushButton("CLOSE")
             btn_close.setMinimumHeight(40)
-            btn_close.setStyleSheet("background-color: #37474f; color: white; font-weight: bold; font-size: 13px;")
+            btn_close.setStyleSheet("font-weight: bold; font-size: 13px;")
+            set_role(btn_close, variant="neutral")
             btn_close.clicked.connect(dialog.accept)
             main_layout.addWidget(btn_close)
 
@@ -6039,6 +5477,7 @@ def main():
         QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
 
     app = QApplication(sys.argv)
+    install_focus_ring(app)
 
     # Bundled Korean font (SIL OFL, config/fonts/OFL.txt): Linux PCs without a CJK font showed
     # Hangul as boxes. Families named in code fall back to it when the PC lacks them.
@@ -6056,20 +5495,18 @@ def main():
     robot = None
     core = CalibrationCore()
 
-    camera_error = None
     if not args.ui:
-        print("[INFO] Initializing Camera Marker Transform System...")
-        try:
-            core.connect_camera()
-        except Exception as e:
-            print(f"[ERROR] Failed to load camera marker system: {e}")
-            print("[INFO] Fallback to UI-only mode.")
-            camera_error = str(e)
-            args.ui = True
+        # 2026-11-24 (user): the camera is connected from the wizard's first slide (or the Camera tab)
+        # after its how-to, not at start, where a failure dropped the whole app into UI-only mode.
+        print("[INFO] Camera not opened at start; connect it on the wizard's first slide or the Camera tab.")
     else:
         print("[INFO] Starting in simulation (UI-only) mode.")
 
-    gui = UnifiedCalibrationApp(core, robot, "right", ui_only=args.ui)
+    gui = UnifiedCalibrationApp(core, robot, ui_only=args.ui)
+    # Dynamic scaling (2026-12-02): shrinks the UI (down to 0.75) whenever a page would scroll; it re-fits
+    # after a resize, when a page is shown and after a language switch (texts change length).
+    gui.ui_scaler = install_ui_scaler(gui)
+    LanguageManager.instance().language_changed.connect(lambda _lang: gui.ui_scaler.schedule_fit(remeasure=True))
     gui.show()
     # Windows' default placement left the bottom of the window off a 1920x1200 screen at 125 %.
     # Centre the frame on the monitor's work area; if it is taller, keep the title bar on screen.
@@ -6080,12 +5517,7 @@ def main():
     # Opens maximized (2026-11-12, user) so the wizard slides fit without scrolling; un-maximizing
     # returns to the centred window above.
     gui.showMaximized()
-    if camera_error:
-        # Used to go to the console only, so the window opened in UI-only mode with no word of
-        # why -- including when the fix is simply a USB 3 cable.
-        QMessageBox.critical(gui, "Camera Connection Failed",
-                             f"Could not connect to RealSense camera:\n{camera_error}\n\n"
-                             "Starting in UI-only mode.")
+    startup_finished()
 
     try:
         sys.exit(app.exec())

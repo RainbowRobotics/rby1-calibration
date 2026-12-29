@@ -1,13 +1,18 @@
 """Wizard progress line: numbered circles strung on one line (2026-11-12, user).
 
-A state per step: "done" (green tick), "now" (blue), "todo" (grey), "failed" (red), "skipped" (dim).
+A state per step: "done" (green tick), "now" (blue), "todo" (grey), "failed" (red), "skipped" (dim),
+"warning" (orange: finished, with a problem to look at; 2026-11-24, user).
 """
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget, QHBoxLayout, QLabel, QFrame
 
+from ui.theme import color as token
+
 
 class StepProgress(QWidget):
-    COLORS = {"done": "#00e676", "now": "#1e88e5", "todo": "#9e9e9e", "failed": "#ff1744", "skipped": "#616161"}
+    # Drawn circles and lines, so the colours come from tokens rather than role properties.
+    COLORS = {"done": token("status.success"), "now": token("status.running"), "todo": token("status.idle"),
+              "failed": token("status.error"), "skipped": token("text.disabled"), "warning": token("status.warning")}
 
     def __init__(self, count, dot=22, font_px=14, parent=None):
         super().__init__(parent)
@@ -37,19 +42,19 @@ class StepProgress(QWidget):
         self.states = list(states)
         for index, (name, state) in enumerate(zip(names, states)):
             color = self.COLORS[state]
-            filled = state in ("done", "now", "failed")
-            self.dots[index].setText({"done": "✓", "failed": "!"}.get(state, str(index + 1)))
+            filled = state in ("done", "now", "failed", "warning")
+            self.dots[index].setText({"done": "✓", "failed": "!", "warning": "!"}.get(state, str(index + 1)))
             self.dots[index].setStyleSheet(
                 f"border: 2px solid {color}; border-radius: {self.dot // 2}px; font-weight: bold;"
-                f" font-size: {self.font_px - 2}px; color: {'#ffffff' if filled else color};"
+                f" font-size: {self.font_px - 2}px; color: {token('text.strong') if filled else color};"
                 f" background-color: {color if filled else 'transparent'};")
             self.labels[index].setText(name)
-            weight = "bold" if state in ("now", "failed") else "normal"
-            text_color = "#dddddd" if state == "done" else color
+            weight = "bold" if state in ("now", "failed", "warning") else "normal"
+            text_color = token("text.emphasis") if state == "done" else color
             self.labels[index].setStyleSheet(f"font-size: {self.font_px}px; font-weight: {weight}; color: {text_color};")
             tip = tooltips[index] if tooltips else ""
             self.dots[index].setToolTip(tip)
             self.labels[index].setToolTip(tip)
             if index:
                 reached = state != "todo"
-                self.lines[index - 1].setStyleSheet(f"background-color: {self.COLORS['done'] if reached else '#444444'};")
+                self.lines[index - 1].setStyleSheet(f"background-color: {self.COLORS['done'] if reached else token('surface.border_strong')};")

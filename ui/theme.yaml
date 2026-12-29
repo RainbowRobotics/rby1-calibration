@@ -1,0 +1,49 @@
+# Colour tokens for the whole UI. dark_theme.qss refers to them as {{group.name}}; widgets get role
+# properties (variant / status / tone), not colours. Table and meaning of each token: .claude/rules/ui.md.
+surface:
+  base: "#121212"
+  panel: "#1a1a1a"
+  input: "#1e1e1e"
+  raised: "#2a2a2a"
+  divider: "#2d2d2d"
+  border: "#333333"
+  border_strong: "#444444"
+  border_focus: "#777777"
+  disabled: "#262626"
+  header: "#263238"
+  video: "#000000"
+text:
+  strong: "#ffffff"
+  emphasis: "#dddddd"
+  primary: "#e0e0e0"
+  secondary: "#b0bec5"
+  muted: "#9e9e9e"
+  disabled: "#616161"
+  on_save: "#000000"
+tone:
+  value: "#00e5ff"
+  section: "#448aff"
+  headline: "#ffd700"
+  guide: "#ff5252"
+status:
+  idle: "#9e9e9e"
+  running: "#1e88e5"
+  success: "#00e676"
+  warning: "#ff9800"
+  error: "#ff1744"
+variant:
+  default: {bg: "#2c3e50", hover: "#34495e", pressed: "#1a252f"}
+  move: {bg: "#2b5278", hover: "#34689a", pressed: "#1f3d5a"}
+  primary: {bg: "#1e88e5", hover: "#2196f3", pressed: "#1565c0"}
+  run: {bg: "#43a047", hover: "#4caf50", pressed: "#388e3c"}
+  apply: {bg: "#d84315", hover: "#e64a19", pressed: "#bf360c"}
+  save: {bg: "#fb8c00", hover: "#ffa726", pressed: "#ef6c00"}
+  neutral: {bg: "#546e7a", hover: "#78909c", pressed: "#37474f"}
+  danger: {bg: "#e53935", hover: "#ef5350", pressed: "#d32f2f"}
+control:
+  check:
+    text: "#80d8ff"
+    border: "#40c4ff"
+    fill: "#0091ea"
+    fill_hover: "#00b0ff"
+    box: "#0d2744"

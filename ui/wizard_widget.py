@@ -6,14 +6,18 @@ import sys
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QStackedWidget, QGroupBox, QCheckBox, QLineEdit, QMessageBox, QDialog,
-    QRadioButton, QButtonGroup, QSpinBox, QSlider, QScrollArea, QFrame, QSizePolicy, QGridLayout
+    QRadioButton, QButtonGroup, QSpinBox, QSlider, QScrollArea, QFrame, QSizePolicy, QGridLayout,
+    QApplication, QPlainTextEdit
 )
 from PySide6.QtCore import Qt, QTimer, QObject, QEvent, QUrl
 from PySide6.QtGui import QFont, QPixmap, QDesktopServices
 from core.language import LanguageManager, tr
 from ui.marker_monitor_panel import MarkerMonitorPanel
-from ui.busy_indicator import BusyIndicator
+from ui.busy_indicator import BusyIndicator, set_button_busy
+from ui.checker_size_input import CheckerSizeInput
 from ui.step_progress import StepProgress
+from ui.theme import color, set_role, wrapped_text_height
+from ui.toggle_switch import ToggleSwitch
 from core.robot.home_offset import home_reset_pending
 
 def get_asset_path(relative_path):
@@ -47,7 +51,9 @@ class WrappedLabelHeight(QObject):
 
     @staticmethod
     def reserve(label):
-        need = max(label.property("wrap_base_min_height") or 0, label.heightForWidth(label.width()))
+        # wrapped_text_height, not label.heightForWidth: that one counts the current minimum, so a height
+        # reserved at a narrower width never shrank back (2026-12-03: 86-130 px kept for a 34 px line).
+        need = max(label.property("wrap_base_min_height") or 0, wrapped_text_height(label, label.width()))
         if label.minimumHeight() != need:
             label.setMinimumHeight(need)
 
@@ -56,20 +62,21 @@ class HowToMoveArmsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("dialogs.how_to_move_arms.title"))
         self.resize(750, 520)
-        self.setStyleSheet("""
-            QDialog { background-color: #1e1e1e; color: #ffffff; }
-            QLabel { color: #ffffff; font-size: 14px; }
-            QGroupBox { border: 1px solid #333333; border-radius: 8px; margin-top: 15px; font-weight: bold; font-size: 15px; color: #e0e0e0; padding: 10px; background-color: #1a1a1a; }
-            QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 15px; padding: 0 6px; background-color: #1e1e1e; color: #90caf9; }
-            QPushButton { background-color: #1e88e5; color: white; font-weight: bold; font-size: 14px; padding: 8px 16px; border-radius: 6px; }
-            QPushButton:hover { background-color: #2196f3; }
+        # This sheet's QLabel/QPushButton rules beat the main window's role selectors, so children here use color().
+        self.setStyleSheet(f"""
+            QDialog {{ background-color: {color('surface.input')}; color: {color('text.strong')}; }}
+            QLabel {{ color: {color('text.strong')}; font-size: 14px; }}
+            QGroupBox {{ border: 1px solid {color('surface.border')}; border-radius: 8px; margin-top: 15px; font-weight: bold; font-size: 15px; color: {color('text.primary')}; padding: 10px; background-color: {color('surface.panel')}; }}
+            QGroupBox::title {{ subcontrol-origin: margin; subcontrol-position: top left; left: 15px; padding: 0 6px; background-color: {color('surface.input')}; color: {color('tone.section')}; }}
+            QPushButton {{ background-color: {color('variant.primary.bg')}; color: {color('text.strong')}; font-weight: bold; font-size: 14px; padding: 8px 16px; border-radius: 6px; }}
+            QPushButton:hover {{ background-color: {color('variant.primary.hover')}; }}
         """)
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
 
         lbl_title = QLabel(tr("dialogs.how_to_move_arms.lbl_title"))
-        lbl_title.setStyleSheet("font-size: 20px; font-weight: bold; color: #ffd700;")
+        lbl_title.setStyleSheet(f"font-size: 20px; font-weight: bold; color: {color('tone.headline')};")
         lbl_title.setAlignment(Qt.AlignCenter)
         layout.addWidget(lbl_title)
 
@@ -92,12 +99,12 @@ class HowToMoveArmsDialog(QDialog):
         ]
         for txt in insts:
             lbl = QLabel(txt)
-            lbl.setStyleSheet("font-size: 14px; color: #dddddd; font-weight: bold;")
+            lbl.setStyleSheet(f"font-size: 14px; color: {color('text.emphasis')}; font-weight: bold;")
             lbl.setWordWrap(True)
             box_layout.addWidget(lbl)
 
         warn_lbl = QLabel(tr("dialogs.how_to_move_arms.warn_lbl"))
-        warn_lbl.setStyleSheet("font-size: 16px; color: #ff5252; font-weight: bold;")
+        warn_lbl.setStyleSheet(f"font-size: 16px; font-weight: bold; color: {color('tone.guide')};")
         warn_lbl.setWordWrap(True)
         warn_lbl.setAlignment(Qt.AlignCenter)
         box_layout.addWidget(warn_lbl)
@@ -126,11 +133,12 @@ class RobotIpDialog(QDialog):
     def __init__(self, current_address="", parent=None):
         super().__init__(parent)
         self.setWindowTitle(tr("dialogs.robot_ip.title"))
-        self.setStyleSheet("""
-            QDialog { background-color: #1e1e1e; color: #ffffff; }
-            QLabel { color: #ffffff; font-size: 14px; }
-            QLineEdit { background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 6px; font-size: 15px; }
-            QPushButton { background-color: #1e88e5; color: white; font-weight: bold; font-size: 14px; padding: 8px 16px; border-radius: 6px; }
+        # As in HowToMoveArmsDialog: this sheet beats role selectors, so children here use color().
+        self.setStyleSheet(f"""
+            QDialog {{ background-color: {color('surface.input')}; color: {color('text.strong')}; }}
+            QLabel {{ color: {color('text.strong')}; font-size: 14px; }}
+            QLineEdit {{ background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 6px; font-size: 15px; }}
+            QPushButton {{ background-color: {color('variant.primary.bg')}; color: {color('text.strong')}; font-weight: bold; font-size: 14px; padding: 8px 16px; border-radius: 6px; }}
         """)
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -147,7 +155,7 @@ class RobotIpDialog(QDialog):
         self.lbl_guide.setFixedWidth(520)
         layout.addWidget(self.lbl_guide, alignment=Qt.AlignCenter)
         self.lbl_hotspot = QLabel(tr("dialogs.robot_ip.hotspot", address=HOTSPOT_ROBOT_ADDRESS))
-        self.lbl_hotspot.setStyleSheet("color: #ffd700; font-weight: bold;")
+        self.lbl_hotspot.setStyleSheet(f"font-weight: bold; color: {color('tone.headline')};")
         self.lbl_hotspot.setWordWrap(True)
         self.lbl_hotspot.setFixedWidth(520)
         layout.addWidget(self.lbl_hotspot, alignment=Qt.AlignCenter)
@@ -162,7 +170,7 @@ class RobotIpDialog(QDialog):
         self.btn_ok = QPushButton(tr("dialogs.robot_ip.btn_ok"))
         self.btn_ok.clicked.connect(self.accept)
         self.btn_cancel = QPushButton(tr("dialogs.robot_ip.btn_cancel"))
-        self.btn_cancel.setStyleSheet("background-color: #546e7a;")
+        self.btn_cancel.setStyleSheet(f"background-color: {color('variant.neutral.bg')};")
         self.btn_cancel.clicked.connect(self.reject)
         buttons.addWidget(self.btn_ok, 2)
         buttons.addWidget(self.btn_cancel, 1)
@@ -188,25 +196,32 @@ class CalibrationWizardWidget(QWidget):
     # 2026-11-12 (user): the camera's distortion (intrinsics) calibration comes first, before the robot:
     # a board-printing slide, then the calibration itself. Both are passed over for a camera whose serial
     # number already has its own intrinsics file. They are numbered 0 so steps 1-9 read the same either way.
-    SLIDE_INTRINSICS_PREP = 0    # 0 print the ChArUco board, flat surface (accuracy notice)
-    SLIDE_INTRINSICS_CALIB = 1   # 0-1 intrinsics calibration
-    SLIDE_ROBOT_CONNECT = 2      # 1 robot connection
-    SLIDE_GRIPPER_POSE = 3       # 2 gripper-change pose + tool flange power off (v1.2)
-    SLIDE_CAMERA_MOUNT = 4       # 3 camera bracket assembly & mounting (+ intrinsics warning)
-    SLIDE_GRIPPER_REMOVAL = 5    # 4 gripper removal (v1.2 robots only)
-    SLIDE_MARKER_BRACKET = 6     # 5 marker bracket attachment (photo by robot version)
-    SLIDE_EXPOSURE = 7           # 6 exposure & marker recognition (right arm test pose, auto exposure, zero pose)
-    SLIDE_HOME_OFFSET = 8        # 7 home offset reset
-    SLIDE_CALIBRATION = 9        # 8 calibration start
-    SLIDE_APPLY = 10             # 9 apply home offset
-    SLIDE_COUNT = 11
+    # 2026-11-24 (user): the app no longer opens the camera at start; the first slide says how to connect
+    # it and connects it from a button. The intrinsics slides became 0-1 and 0-2.
+    SLIDE_CAMERA_CONNECT = 0     # 0 camera connection (guide, connect button, model / serial)
+    SLIDE_INTRINSICS_PREP = 1    # 0-1 print the ChArUco board, flat surface (accuracy notice)
+    SLIDE_INTRINSICS_CALIB = 2   # 0-2 intrinsics calibration
+    SLIDE_ROBOT_CONNECT = 3      # 1 robot connection
+    SLIDE_GRIPPER_POSE = 4       # 2 gripper-change pose + tool flange power off (v1.2)
+    SLIDE_CAMERA_MOUNT = 5       # 3 camera bracket assembly & mounting (+ intrinsics warning)
+    SLIDE_GRIPPER_REMOVAL = 6    # 4 gripper removal (v1.2 robots only)
+    SLIDE_MARKER_BRACKET = 7     # 5 marker bracket attachment (photo by robot version)
+    SLIDE_EXPOSURE = 8           # 6 exposure & marker recognition (right arm test pose, auto exposure, zero pose)
+    SLIDE_HOME_OFFSET = 9        # 7 home offset reset
+    SLIDE_CALIBRATION = 10       # 8 calibration start
+    SLIDE_CHECK_POSE = 11        # 9 check pose (baseline / optimized), hands together / apart while held
+    SLIDE_APPLY = 12             # 10 zero pose comparison, apply or roll back the home offset
+    SLIDE_COUNT = 13
     CHARUCO_BOARD_PDF = "calib.io_charuco_297x210_5x8_36_27_DICT_5X5.pdf"
+    # A v1.2 robot carries either gripper, and the screws to remove differ.
+    GRIPPER_MANUAL_PDF = "manual/rby1_high_speed_gripper_manual.pdf"
     # 2026-11-12 (user): the separate zero-pose slide is gone; the exposure slide's zero button does
     # the same move and its Next waits for it, so the reset still starts from the zero pose.
     # Marker bracket photo per robot version (taken from the connected robot).
     BRACKET_ASSEMBLE_IMAGES = {"1.2": "img/marker_bracket_assemble_1_2.png",
                                "1.3": "img/marker_bracket_assemble_1_3.png"}
     TITLE_KEYS = {
+        SLIDE_CAMERA_CONNECT: "wizard.slides.slide_camera_connect.title",
         SLIDE_INTRINSICS_PREP: "wizard.slides.slide_intrinsics_prep.title",
         SLIDE_GRIPPER_POSE: "wizard.slides.slide_gripper_pose.title",
         SLIDE_CAMERA_MOUNT: "wizard.slides.slide_0.title",
@@ -217,15 +232,18 @@ class CalibrationWizardWidget(QWidget):
         SLIDE_EXPOSURE: "wizard.slides.slide_exposure.title",
         SLIDE_HOME_OFFSET: "wizard.slides.slide_6.title",
         SLIDE_CALIBRATION: "wizard.slides.slide_7.title",
+        SLIDE_CHECK_POSE: "wizard.slides.slide_check_pose.title",
         SLIDE_APPLY: "wizard.slides.slide_8.title",
     }
     # Progress line on top (2026-11-12, user): four stages, each a run of slides.
     STAGE_KEYS = ("prep", "mount", "calib", "result")
-    SLIDE_STAGE = {SLIDE_INTRINSICS_PREP: 0, SLIDE_INTRINSICS_CALIB: 0, SLIDE_ROBOT_CONNECT: 0,
+    SLIDE_STAGE = {SLIDE_CAMERA_CONNECT: 0, SLIDE_INTRINSICS_PREP: 0, SLIDE_INTRINSICS_CALIB: 0, SLIDE_ROBOT_CONNECT: 0,
                    SLIDE_GRIPPER_POSE: 1, SLIDE_CAMERA_MOUNT: 1, SLIDE_GRIPPER_REMOVAL: 1, SLIDE_MARKER_BRACKET: 1,
-                   SLIDE_EXPOSURE: 2, SLIDE_HOME_OFFSET: 2, SLIDE_CALIBRATION: 2, SLIDE_APPLY: 3}
+                   SLIDE_EXPOSURE: 2, SLIDE_HOME_OFFSET: 2, SLIDE_CALIBRATION: 2, SLIDE_CHECK_POSE: 3,
+                   SLIDE_APPLY: 3}
     # The smaller line on the calibration slide follows the core's own progress events of the Full Auto run.
     RUN_KEYS = ("run_wrist", "run_head", "run_collect", "run_solve")
+    STAGE_RUN_INDEX = {"step1": 0, "step2": 1, "step3": 3}   # where a stage's warnings are shown
     # Slides that show the live camera feed (main_ui.update_video_frame).
     VIDEO_SLIDES = (SLIDE_CAMERA_MOUNT, SLIDE_INTRINSICS_CALIB, SLIDE_EXPOSURE)
 
@@ -243,7 +261,8 @@ class CalibrationWizardWidget(QWidget):
         self.layout.addWidget(self.stage_progress)
 
         self.lbl_wizard_title = QLabel()
-        self.lbl_wizard_title.setStyleSheet("font-size: 20px; font-weight: bold; color: #ffd700;")
+        self.lbl_wizard_title.setStyleSheet("font-size: 20px; font-weight: bold;")
+        set_role(self.lbl_wizard_title, tone="headline")
         self.lbl_wizard_title.setAlignment(Qt.AlignCenter)
         self.layout.addWidget(self.lbl_wizard_title)
 
@@ -260,9 +279,12 @@ class CalibrationWizardWidget(QWidget):
         for btn in (self.btn_prev, self.btn_skip, self.btn_next):
             btn.setFixedSize(140, 40)
 
-        self.btn_prev.setStyleSheet("background-color: #546e7a; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
-        self.btn_skip.setStyleSheet("background-color: #e53935; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
-        self.btn_next.setStyleSheet("background-color: #1e88e5; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
+        self.btn_prev.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
+        set_role(self.btn_prev, variant="neutral")
+        self.btn_skip.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
+        set_role(self.btn_skip, variant="danger")
+        self.btn_next.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
+        set_role(self.btn_next, variant="primary")
 
         self.btn_prev.clicked.connect(self.go_prev)
         self.btn_skip.clicked.connect(self.go_next)
@@ -277,6 +299,7 @@ class CalibrationWizardWidget(QWidget):
 
         # State tracking for each step to enable Next
         self.step_completed = [False] * self.SLIDE_COUNT
+        self.step_completed[self.SLIDE_CAMERA_CONNECT] = False    # set by refresh_camera_connect
         self.step_completed[self.SLIDE_INTRINSICS_PREP] = True
         self.step_completed[self.SLIDE_GRIPPER_POSE] = False      # Move (+ power off) or Skip
         self.step_completed[self.SLIDE_CAMERA_MOUNT] = True
@@ -288,15 +311,19 @@ class CalibrationWizardWidget(QWidget):
         self.step_completed[self.SLIDE_EXPOSURE] = False          # Must confirm the exposure and reach the zero pose
         self.exposure_zero_done = False
         self.step_completed[self.SLIDE_CALIBRATION] = False
+        self.step_completed[self.SLIDE_CHECK_POSE] = True
         self.step_completed[self.SLIDE_APPLY] = True
 
         self.check_pose_init_done = False
+        self.check_pose_state = None     # "baseline" / "optimized" once a check pose was reached (gather / spread)
 
-        # Unified Timer for Step 1 + Step 2 Calibration
+        # Unified Timer for Step 1 + Step 3 Calibration
         self.unified_timer = QTimer(self)
         self.unified_timer.timeout.connect(self.update_unified_time)
         self.unified_elapsed = 0
         self.run_phase, self.run_detail, self.run_skipped, self.run_outcome = -1, None, set(), None
+        self.run_warnings = {}     # run-line index -> core warnings (sequences/run_warnings.py)
+        self.run_warning_logs = {}  # run-line index -> that stage's [WARN] log lines
 
         # Connect language changed signal
         LanguageManager.instance().language_changed.connect(self.on_language_changed)
@@ -306,6 +333,7 @@ class CalibrationWizardWidget(QWidget):
         self.wrapped_label_height = WrappedLabelHeight(
             [label for label in self.findChildren(QLabel) if label.wordWrap()], self)
         self.stacked_widget.currentChanged.connect(self.update_navigation)
+        self.stacked_widget.currentChanged.connect(self.release_run_led)
         bridge = getattr(parent, "core_bridge", None)
         if bridge is not None:
             bridge.progress.connect(self.on_core_progress)
@@ -317,12 +345,15 @@ class CalibrationWizardWidget(QWidget):
         """kwargs values may be (key, kwargs) pairs themselves, translated too."""
         return tr(key, **{k: tr(v[0], **v[1]) if isinstance(v, tuple) else v for k, v in kwargs.items()})
 
-    def set_status(self, label, key, style=None, **kwargs):
-        """Show a translated status line; a language switch shows it again in the new language."""
+    def set_status(self, label, key, status=None, **kwargs):
+        """Show a translated status line; a language switch shows it again in the new language.
+        status: a role name ("success", "value", ...); tone names go to the tone property."""
         self.status_texts[label] = (key, kwargs)
         label.setText(self.status_text(key, kwargs))
-        if style:
-            label.setStyleSheet(style)
+        if status in ("value", "section", "headline", "guide"):
+            set_role(label, status="", tone=status)
+        elif status:
+            set_role(label, status=status, tone="")
 
     def on_language_changed(self, lang):
         self.update_navigation(self.stacked_widget.currentIndex())
@@ -337,9 +368,13 @@ class CalibrationWizardWidget(QWidget):
         if hasattr(self, 'lbl_inst0_2'): self.lbl_inst0_2.setText(tr("wizard.slides.slide_0.inst2"))
         if hasattr(self, 'lbl_cam_bracket_head'): self.lbl_cam_bracket_head.setText(tr("wizard.slides.slide_0.cap_head"))
         if hasattr(self, 'lbl_cam_bracket_nohead'): self.lbl_cam_bracket_nohead.setText(tr("wizard.slides.slide_0.cap_nohead"))
+        if hasattr(self, 'lbl_cc_steps'): self.lbl_cc_steps.setText(tr("wizard.slides.slide_camera_connect.steps"))
+        if hasattr(self, 'btn_cc_connect'): self.btn_cc_connect.setText(tr("wizard.slides.slide_camera_connect.btn_connect"))
+        self.refresh_camera_connect()
         if hasattr(self, 'lbl_prep_notice'): self.lbl_prep_notice.setText(tr("wizard.slides.slide_intrinsics_prep.notice"))
         if hasattr(self, 'lbl_prep_steps'): self.lbl_prep_steps.setText(self.intrinsics_prep_steps())
         if hasattr(self, 'btn_open_board'): self.btn_open_board.setText(tr("wizard.slides.slide_intrinsics_prep.btn_open"))
+        if hasattr(self, 'checker_input'): self.checker_input.retranslate()
 
         # Gripper-change pose
         if hasattr(self, 'lbl_gp_desc'): self.refresh_gripper_pose_desc()
@@ -349,7 +384,7 @@ class CalibrationWizardWidget(QWidget):
 
         # Gripper removal & marker bracket attachment
         if hasattr(self, 'd1_2_box'): self.d1_2_box.setTitle(tr("wizard.slides.slide_1.box_title"))
-        if hasattr(self, 'lbl_m1'): self.lbl_m1.setText(tr("wizard.slides.slide_1.inst1"))
+        if hasattr(self, 'lbl_m1'): self.lbl_m1.setText(self.gripper_removal_text())
         if hasattr(self, 'mb_box'): self.mb_box.setTitle(tr("wizard.slides.slide_marker_bracket.box_title"))
         if hasattr(self, 'lbl_mb_cap_assemble'): self.lbl_mb_cap_assemble.setText(tr("wizard.slides.slide_marker_bracket.cap_assemble"))
         if hasattr(self, 'lbl_mb_cap_overview'): self.lbl_mb_cap_overview.setText(tr("wizard.slides.slide_marker_bracket.cap_overview"))
@@ -398,7 +433,6 @@ class CalibrationWizardWidget(QWidget):
         if hasattr(self, 't2'): self.t2.setText(tr("wizard.slides.slide_4.title"))
         if hasattr(self, 'd2'): self.d2.setText(tr("wizard.slides.slide_4.inst1"))
         if hasattr(self, 'head_desc'): self.head_desc.setText(tr("wizard.slides.slide_4.head_note"))
-        if hasattr(self, 'lbl_bracket_query'): self.lbl_bracket_query.setText(tr("wizard.slides.slide_4.additional_bracket_query"))
         if hasattr(self, 'rdo_bracket_yes'): self.rdo_bracket_yes.setText(tr("wizard.slides.slide_4.yes"))
         if hasattr(self, 'rdo_bracket_no'): self.rdo_bracket_no.setText(tr("wizard.slides.slide_4.no"))
         if hasattr(self, 'conn_box'): self.conn_box.setTitle(tr("wizard.slides.slide_4.box_title"))
@@ -417,7 +451,7 @@ class CalibrationWizardWidget(QWidget):
         if hasattr(self, 'lbl_p1_warn'): self.lbl_p1_warn.setText(tr("wizard.slides.slide_6.shoulder_warn"))
         if hasattr(self, 'lbl_p2'): self.lbl_p2.setText(tr("wizard.slides.slide_6.inst2"))
         if hasattr(self, 'lbl_p3'): self.lbl_p3.setText(tr("wizard.slides.slide_6.inst3"))
-        if hasattr(self, 'btn_step3_reset'): self.btn_step3_reset.setText(tr("wizard.slides.slide_6.btn_reset"))
+        if hasattr(self, 'btn_wizard_home_reset'): self.btn_wizard_home_reset.setText(tr("wizard.slides.slide_6.btn_reset"))
 
         # Slide 8 (Calibration Pipeline)
         if hasattr(self, 't4'): self.t4.setText(tr("wizard.slides.slide_7.title"))
@@ -435,8 +469,8 @@ class CalibrationWizardWidget(QWidget):
         if hasattr(self, 'apply_instructions_box'): self.apply_instructions_box.setTitle(tr("wizard.slides.slide_8.box_title"))
         if hasattr(self, 'lbl_apply1'): self.lbl_apply1.setText(tr("wizard.slides.slide_8.inst1"))
         if hasattr(self, 'lbl_apply2'): self.lbl_apply2.setText(tr("wizard.slides.slide_8.inst2"))
-        if hasattr(self, 'lbl_apply3'): self.lbl_apply3.setText(tr("wizard.slides.slide_8.inst3"))
-        if hasattr(self, 'lbl_apply4'): self.lbl_apply4.setText(tr("wizard.slides.slide_8.inst4"))
+        if hasattr(self, 'lbl_check_desc'): self.lbl_check_desc.setText(tr("wizard.slides.slide_check_pose.desc"))
+        if hasattr(self, 'lbl_check_gap_hint'): self.refresh_check_gap_hint()
         if hasattr(self, 'btn_rollback_zero'):
             self.btn_rollback_zero.setText(tr("wizard.slides.slide_8.btn_rollback_zero"))
         if hasattr(self, 'btn_new_offset_zero'):
@@ -445,6 +479,9 @@ class CalibrationWizardWidget(QWidget):
             self.btn_rollback_preview.setText(tr("wizard.slides.slide_8.btn_rollback_preview"))
         if hasattr(self, 'btn_new_offset_preview'):
             self.btn_new_offset_preview.setText(tr("wizard.slides.slide_8.btn_new_offset_preview"))
+        if hasattr(self, 'btn_check_gather'):
+            self.btn_check_gather.setText(tr("wizard.step6.btn_gather"))
+            self.btn_check_spread.setText(tr("wizard.step6.btn_spread"))
         if hasattr(self, 'btn_rollback_joint'):
             self.btn_rollback_joint.setText(tr("wizard.slides.slide_8.btn_rollback_joint"))
         if hasattr(self, 'btn_apply_new_offset'):
@@ -469,9 +506,10 @@ class CalibrationWizardWidget(QWidget):
         return f"{tr('wizard.slides.slide_exposure.brightness_guide')}\n{tr('wizard.slides.slide_exposure.inst')}"
 
     @staticmethod
-    def caption_label(text, style="font-size: 14px; color: #ffd700; font-weight: bold;"):
+    def caption_label(text, tone="headline"):
         lbl = QLabel(text)
-        lbl.setStyleSheet(style)
+        lbl.setStyleSheet("font-size: 14px; font-weight: bold;")
+        set_role(lbl, tone=tone)
         lbl.setWordWrap(True)
         lbl.setAlignment(Qt.AlignCenter)
         return lbl
@@ -509,18 +547,18 @@ class CalibrationWizardWidget(QWidget):
         # distortion calibration slides before the robot connection.
 
         self.d0_box = QGroupBox(tr("wizard.slides.slide_0.box_title"))
-        self.d0_box.setStyleSheet("QGroupBox::title { color: #00e5ff; font-weight: bold; font-size: 16px;}")
+        self.d0_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.value')}; font-weight: bold; font-size: 16px;}}")
         self.d0_box.setFixedWidth(750)
         d0_layout = QVBoxLayout(self.d0_box)
         d0_layout.setSpacing(8)
 
         self.lbl_inst0_1 = QLabel(tr("wizard.slides.slide_0.inst1"))
-        self.lbl_inst0_1.setStyleSheet("font-size: 15px; color: #dddddd; font-weight: bold;")
+        self.lbl_inst0_1.setStyleSheet(f"font-size: 15px; color: {color('text.emphasis')}; font-weight: bold;")
         self.lbl_inst0_1.setWordWrap(True)
         d0_layout.addWidget(self.lbl_inst0_1)
 
         self.lbl_inst0_2 = QLabel(tr("wizard.slides.slide_0.inst2"))
-        self.lbl_inst0_2.setStyleSheet("font-size: 15px; color: #dddddd; font-weight: bold;")
+        self.lbl_inst0_2.setStyleSheet(f"font-size: 15px; color: {color('text.emphasis')}; font-weight: bold;")
         self.lbl_inst0_2.setWordWrap(True)
         d0_layout.addWidget(self.lbl_inst0_2)
 
@@ -533,7 +571,7 @@ class CalibrationWizardWidget(QWidget):
         l_gp.setSpacing(14)
         l_gp.setAlignment(Qt.AlignCenter)
         self.lbl_gp_desc = QLabel(tr("wizard.slides.slide_gripper_pose.desc"))
-        self.lbl_gp_desc.setStyleSheet("font-size: 16px; color: #dddddd; font-weight: bold;")
+        self.lbl_gp_desc.setStyleSheet(f"font-size: 16px; color: {color('text.emphasis')}; font-weight: bold;")
         self.lbl_gp_desc.setWordWrap(True)
         self.lbl_gp_desc.setAlignment(Qt.AlignCenter)
         self.lbl_gp_desc.setFixedWidth(900)
@@ -543,13 +581,17 @@ class CalibrationWizardWidget(QWidget):
         gp_row.setAlignment(Qt.AlignCenter)
         self.btn_gripper_pose = QPushButton(tr("wizard.slides.slide_gripper_pose.btn_move"))
         self.btn_gripper_pose.setMinimumSize(360, 52)
-        self.btn_gripper_pose.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; font-size: 16px; border-radius: 6px; padding: 0 20px;")
+        self.btn_gripper_pose.setStyleSheet("font-weight: bold; font-size: 16px; border-radius: 6px; padding: 0 20px;")
+        set_role(self.btn_gripper_pose, variant="move")
+        # 2026-11-25 (user): one click goes all the way, with a stop button beside it. The hold-to-move version
+        # (2026-11-24) was dropped as confusing for this long move.
         self.btn_gripper_pose.clicked.connect(self.move_to_gripper_pose)
         gp_row.addWidget(self.btn_gripper_pose)
         self.btn_gp_stop = QPushButton(tr("wizard.btn_stop_motion"))
         self.btn_gp_stop.setMinimumSize(160, 52)
-        self.btn_gp_stop.setStyleSheet("background-color: #e53935; color: white; font-weight: bold; font-size: 16px; border-radius: 6px;")
-        self.btn_gp_stop.clicked.connect(self.exposure_stop_motion)
+        self.btn_gp_stop.setStyleSheet("font-weight: bold; font-size: 16px; border-radius: 6px;")
+        set_role(self.btn_gp_stop, variant="danger")
+        self.btn_gp_stop.clicked.connect(self.stop_gripper_pose)
         gp_row.addWidget(self.btn_gp_stop)
         l_gp.addLayout(gp_row)
         self.lbl_gripper_pose_status = QLabel()
@@ -565,12 +607,12 @@ class CalibrationWizardWidget(QWidget):
         l_gr.setSpacing(10)
         l_gr.setAlignment(Qt.AlignCenter)
         self.d1_2_box = QGroupBox(tr("wizard.slides.slide_1.box_title"))
-        self.d1_2_box.setStyleSheet("QGroupBox::title { color: #00e5ff; font-weight: bold; font-size: 16px;}")
+        self.d1_2_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.value')}; font-weight: bold; font-size: 16px;}}")
         self.d1_2_box.setFixedWidth(900)
         d1_2_layout = QVBoxLayout(self.d1_2_box)
         d1_2_layout.setSpacing(8)
-        self.lbl_m1 = QLabel(tr("wizard.slides.slide_1.inst1"))
-        self.lbl_m1.setStyleSheet("font-size: 15px; color: #dddddd; font-weight: bold;")
+        self.lbl_m1 = QLabel(self.gripper_removal_text())
+        self.lbl_m1.setStyleSheet(f"font-size: 15px; color: {color('text.emphasis')}; font-weight: bold;")
         self.lbl_m1.setWordWrap(True)
         self.lbl_m1.setOpenExternalLinks(True)
         d1_2_layout.addWidget(self.lbl_m1)
@@ -605,13 +647,13 @@ class CalibrationWizardWidget(QWidget):
         self.bracket_version = "1.2"
 
         self.mb_box = QGroupBox(tr("wizard.slides.slide_marker_bracket.box_title"))
-        self.mb_box.setStyleSheet("QGroupBox::title { color: #00e5ff; font-weight: bold; font-size: 16px;}")
+        self.mb_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.value')}; font-weight: bold; font-size: 16px;}}")
         self.mb_box.setFixedWidth(900)
         mb_layout = QVBoxLayout(self.mb_box)
         mb_layout.setSpacing(8)
         for i in (1, 2, 3):
             lbl = QLabel(tr(f"wizard.slides.slide_marker_bracket.inst{i}"))
-            lbl.setStyleSheet("font-size: 15px; color: #dddddd; font-weight: bold;")
+            lbl.setStyleSheet(f"font-size: 15px; color: {color('text.emphasis')}; font-weight: bold;")
             lbl.setWordWrap(True)
             setattr(self, f"lbl_mb{i}", lbl)
             mb_layout.addWidget(lbl)
@@ -630,7 +672,7 @@ class CalibrationWizardWidget(QWidget):
         self.t_exp.setVisible(False)
 
         self.d_exp = QLabel(self.exposure_instructions())
-        self.d_exp.setStyleSheet("font-size: 15px; color: #dddddd; font-weight: bold;")
+        self.d_exp.setStyleSheet(f"font-size: 15px; color: {color('text.emphasis')}; font-weight: bold;")
         self.d_exp.setWordWrap(True)
         self.d_exp.setAlignment(Qt.AlignCenter)
         slide_exp_layout.addWidget(self.d_exp)
@@ -646,7 +688,7 @@ class CalibrationWizardWidget(QWidget):
         # Each frame is scaled to the label's size; letting the pixmap set the size hint grew the label
         # frame after frame until the slide scrolled (2026-11-12, 1536x889 window).
         self.wizard_exposure_video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.wizard_exposure_video_label.setStyleSheet("background-color: black; color: white; border: 2px solid #2d2d2d; border-radius: 8px;")
+        self.wizard_exposure_video_label.setStyleSheet(f"background-color: {color('surface.video')}; color: {color('text.strong')}; border: 2px solid {color('surface.divider')}; border-radius: 8px;")
         exp_left.addWidget(self.wizard_exposure_video_label, 1)
 
         # Live recognition and jitter of both markers, measured by the core (MarkerMonitor). The same
@@ -659,11 +701,11 @@ class CalibrationWizardWidget(QWidget):
         # Right: robot poses that show a marker to the camera, then the exposure controls
         exp_right = QVBoxLayout()
         self.exp_motion_box = QGroupBox(tr("wizard.slides.slide_exposure.motion_title"))
-        self.exp_motion_box.setStyleSheet("QGroupBox::title { color: #00e5ff; font-weight: bold; font-size: 15px;}")
+        self.exp_motion_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.value')}; font-weight: bold; font-size: 15px;}}")
         motion_layout = QVBoxLayout(self.exp_motion_box)
         motion_layout.setSpacing(6)
         self.lbl_exp_motion_note = QLabel(tr("wizard.slides.slide_exposure.motion_note"))
-        self.lbl_exp_motion_note.setStyleSheet("color: #dddddd; font-size: 13px; font-weight: bold;")
+        self.lbl_exp_motion_note.setStyleSheet(f"color: {color('text.emphasis')}; font-size: 13px; font-weight: bold;")
         self.lbl_exp_motion_note.setWordWrap(True)
         motion_layout.addWidget(self.lbl_exp_motion_note)
         # Steps 1) to 4) run top to bottom (2026-11-12, user: the loose buttons were confusing). 1) is one
@@ -671,18 +713,21 @@ class CalibrationWizardWidget(QWidget):
         step1_row = QHBoxLayout()
         self.btn_exp_auto = QPushButton(tr("wizard.slides.slide_exposure.btn_auto"))
         self.btn_exp_auto.setMinimumHeight(40)
-        self.btn_exp_auto.setStyleSheet("background-color: #448aff; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
+        self.btn_exp_auto.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
+        set_role(self.btn_exp_auto, variant="primary")
         self.btn_exp_auto.clicked.connect(self.exposure_run_auto)
         step1_row.addWidget(self.btn_exp_auto, 3)
         self.btn_exp_stop = QPushButton(tr("wizard.btn_stop_motion"))
         self.btn_exp_stop.setMinimumHeight(40)
-        self.btn_exp_stop.setStyleSheet("background-color: #e53935; color: white; font-weight: bold; font-size: 14px; border-radius: 6px;")
+        self.btn_exp_stop.setStyleSheet("font-weight: bold; font-size: 14px; border-radius: 6px;")
+        set_role(self.btn_exp_stop, variant="danger")
         self.btn_exp_stop.clicked.connect(self.exposure_stop_motion)
         step1_row.addWidget(self.btn_exp_stop, 1)
         motion_layout.addLayout(step1_row)
         self.btn_exp_zero = QPushButton(tr("wizard.slides.slide_exposure.btn_zero"))
         self.btn_exp_zero.setMinimumHeight(36)
-        self.btn_exp_zero.setStyleSheet("background-color: #43a047; color: white; font-weight: bold; font-size: 14px; border-radius: 6px;")
+        self.btn_exp_zero.setStyleSheet("font-weight: bold; font-size: 14px; border-radius: 6px;")
+        set_role(self.btn_exp_zero, variant="run")
         self.btn_exp_zero.clicked.connect(self.exposure_move_zero)
         self.lbl_exp_motion_status = QLabel()
         self.lbl_exp_motion_status.setWordWrap(True)
@@ -692,7 +737,7 @@ class CalibrationWizardWidget(QWidget):
         exp_right.addWidget(self.exp_motion_box)
 
         self.exp_ctrl_box = exp_ctrl_box = QGroupBox(tr("wizard.slides.slide_exposure.manual_title"))   # 2)
-        exp_ctrl_box.setStyleSheet("QGroupBox::title { color: #00e5ff; font-weight: bold; font-size: 15px;}")
+        exp_ctrl_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.value')}; font-weight: bold; font-size: 15px;}}")
         exp_ctrl_layout = QVBoxLayout()
         exp_ctrl_layout.setSpacing(6)
 
@@ -700,23 +745,23 @@ class CalibrationWizardWidget(QWidget):
         # 4) the zero pose; the exposure controls and the 3) check show only with 'Adjust by hand'.
         self.lbl_exp_choice = QLabel()
         self.lbl_exp_choice.setWordWrap(True)
-        self.lbl_exp_choice.setStyleSheet("color: #dddddd; font-size: 14px; font-weight: bold;")
+        self.lbl_exp_choice.setStyleSheet(f"color: {color('text.emphasis')}; font-size: 14px; font-weight: bold;")
         exp_ctrl_layout.addWidget(self.lbl_exp_choice)
         choice_row = QHBoxLayout()
         self.btn_exp_accept = QPushButton(tr("wizard.slides.slide_exposure.btn_accept"))
         self.btn_exp_accept.setMinimumHeight(40)
-        self.btn_exp_accept.setStyleSheet(
-            "QPushButton { background-color: #1e88e5; color: white; font-weight: bold; font-size: 14px; border-radius: 6px; padding: 0 12px; }"
-            "QPushButton:disabled { background-color: #262626; color: #616161; }")
+        self.btn_exp_accept.setStyleSheet("font-weight: bold; font-size: 14px; border-radius: 6px; padding: 0 12px;")
+        set_role(self.btn_exp_accept, variant="primary")
         self.btn_exp_accept.clicked.connect(self.accept_auto_exposure)
         choice_row.addWidget(self.btn_exp_accept, 1)
         # Hand-path messages (applied, cancelled, confirmed) take Yes's place while 'Adjust by hand' is on.
         self.lbl_wiz_exp_status = QLabel("")
-        self.lbl_wiz_exp_status.setStyleSheet("color: #ff9800; font-size: 13px; font-weight: bold;")
+        self.lbl_wiz_exp_status.setStyleSheet("font-size: 13px; font-weight: bold;")
+        set_role(self.lbl_wiz_exp_status, status="warning")
         self.lbl_wiz_exp_status.setWordWrap(True)
         choice_row.addWidget(self.lbl_wiz_exp_status, 1)
         self.chk_exp_manual = QCheckBox(tr("wizard.slides.slide_exposure.chk_manual"))
-        self.chk_exp_manual.setStyleSheet("color: #ffffff; font-weight: bold; font-size: 14px;")
+        self.chk_exp_manual.setStyleSheet(f"color: {color('text.strong')}; font-weight: bold; font-size: 14px;")
         self.chk_exp_manual.toggled.connect(self.show_manual_exposure)
         choice_row.addWidget(self.chk_exp_manual)
         exp_ctrl_layout.addLayout(choice_row)
@@ -727,14 +772,15 @@ class CalibrationWizardWidget(QWidget):
         manual_layout.setSpacing(6)
         exp_ctrl_layout.addWidget(self.exp_manual_panel)
 
-        self.chk_wiz_auto_exp = QCheckBox(tr("wizard.slides.slide_exposure.auto_exposure"))
+        self.chk_wiz_auto_exp = ToggleSwitch(tr("wizard.slides.slide_exposure.auto_exposure"))
         self.chk_wiz_auto_exp.setChecked(True)
-        self.chk_wiz_auto_exp.setStyleSheet("color: #ffffff; font-weight: bold; font-size: 14px;")
+        self.chk_wiz_auto_exp.setStyleSheet(f"color: {color('text.strong')}; font-weight: bold; font-size: 14px;")
         self.chk_wiz_auto_exp.toggled.connect(self.on_wiz_auto_exp_toggled)
         # The exposure is kept in memory only (setting.yaml is not written). One line beside the
         # checkbox: wrapped labels in this box squeezed the confirmation checkbox out of shape.
         self.lbl_wiz_exp_not_saved = QLabel(tr("wizard.slides.slide_exposure.not_saved_warn"))
-        self.lbl_wiz_exp_not_saved.setStyleSheet("color: #ffb74d; font-size: 12px; font-weight: bold;")
+        self.lbl_wiz_exp_not_saved.setStyleSheet("font-size: 12px; font-weight: bold;")
+        set_role(self.lbl_wiz_exp_not_saved, status="warning")
         auto_row = QHBoxLayout()
         auto_row.addWidget(self.chk_wiz_auto_exp)
         auto_row.addStretch()
@@ -743,7 +789,7 @@ class CalibrationWizardWidget(QWidget):
 
         spin_row = QHBoxLayout()
         self.lbl_wiz_exp_text = QLabel(tr("wizard.slides.slide_exposure.exposure_label"))
-        self.lbl_wiz_exp_text.setStyleSheet("color: #dddddd; font-size: 14px; font-weight: bold;")
+        self.lbl_wiz_exp_text.setStyleSheet(f"color: {color('text.emphasis')}; font-size: 14px; font-weight: bold;")
         spin_row.addWidget(self.lbl_wiz_exp_text)
 
         self.spin_wiz_exp = QSpinBox()
@@ -751,12 +797,13 @@ class CalibrationWizardWidget(QWidget):
         self.spin_wiz_exp.setSingleStep(500)
         self.spin_wiz_exp.setValue(6000)
         self.spin_wiz_exp.setEnabled(False)
-        self.spin_wiz_exp.setStyleSheet("background-color: #1e1e1e; color: #00e5ff; font-weight: bold; font-size: 14px; padding: 4px;")
+        self.spin_wiz_exp.setStyleSheet(f"background-color: {color('surface.input')}; color: {color('tone.value')}; font-weight: bold; font-size: 14px; padding: 4px;")
         self.spin_wiz_exp.valueChanged.connect(self.on_wiz_exposure_changed)
         spin_row.addWidget(self.spin_wiz_exp)
 
         self.lbl_wiz_exp_ms = QLabel("6.0 ms")
-        self.lbl_wiz_exp_ms.setStyleSheet("color: #ffd700; font-weight: bold; font-size: 14px; min-width: 55px;")
+        self.lbl_wiz_exp_ms.setStyleSheet("font-weight: bold; font-size: 14px; min-width: 55px;")
+        set_role(self.lbl_wiz_exp_ms, tone="headline")
         spin_row.addWidget(self.lbl_wiz_exp_ms)
         manual_layout.addLayout(spin_row)
 
@@ -772,20 +819,22 @@ class CalibrationWizardWidget(QWidget):
         # Filled in by the main window from the connected camera (its range and unit). Beside the value,
         # not on a row of its own, so the hand controls fit a maximized laptop window.
         self.lbl_wiz_exp_range = QLabel("")
-        self.lbl_wiz_exp_range.setStyleSheet("color: #9e9e9e; font-size: 12px;")
+        self.lbl_wiz_exp_range.setStyleSheet(f"color: {color('text.muted')}; font-size: 12px;")
         spin_row.addWidget(self.lbl_wiz_exp_range)
 
         # Action Buttons Row (APPLY, CANCEL)
         wiz_btn_row = QHBoxLayout()
         self.btn_wiz_apply_exp = QPushButton(tr("wizard.slides.slide_exposure.btn_apply"))
         self.btn_wiz_apply_exp.setMinimumHeight(34)
-        self.btn_wiz_apply_exp.setStyleSheet("background-color: #388e3c; color: white; font-weight: bold; font-size: 14px; border-radius: 6px;")
+        self.btn_wiz_apply_exp.setStyleSheet("font-weight: bold; font-size: 14px; border-radius: 6px;")
+        set_role(self.btn_wiz_apply_exp, variant="run")
         self.btn_wiz_apply_exp.clicked.connect(self.on_wiz_apply_exp_clicked)
         wiz_btn_row.addWidget(self.btn_wiz_apply_exp)
 
         self.btn_wiz_cancel_exp = QPushButton(tr("wizard.slides.slide_exposure.btn_cancel"))
         self.btn_wiz_cancel_exp.setMinimumHeight(34)
-        self.btn_wiz_cancel_exp.setStyleSheet("background-color: #546e7a; color: white; font-weight: bold; font-size: 14px; border-radius: 6px;")
+        self.btn_wiz_cancel_exp.setStyleSheet("font-weight: bold; font-size: 14px; border-radius: 6px;")
+        set_role(self.btn_wiz_cancel_exp, variant="neutral")
         self.btn_wiz_cancel_exp.clicked.connect(self.on_wiz_cancel_exp_clicked)
         wiz_btn_row.addWidget(self.btn_wiz_cancel_exp)
         manual_layout.addLayout(wiz_btn_row)
@@ -795,30 +844,30 @@ class CalibrationWizardWidget(QWidget):
         # Confirmation Checkbox to Enable Next Button
         self.chk_wiz_exp_confirmed = QCheckBox(tr("wizard.slides.slide_exposure.chk_confirmed"))
         self.chk_wiz_exp_confirmed.setChecked(False)
-        self.chk_wiz_exp_confirmed.setStyleSheet("""
-            QCheckBox {
-                color: #80d8ff;
+        self.chk_wiz_exp_confirmed.setStyleSheet(f"""
+            QCheckBox {{
+                color: {color('control.check.text')};
                 font-size: 14px;
                 font-weight: bold;
                 padding: 6px 10px;
-                border: 2px solid #0091ea;
+                border: 2px solid {color('control.check.fill')};
                 border-radius: 6px;
-                background-color: #0d2744;
-            }
-            QCheckBox:hover {
-                border: 2px solid #00e5ff;
-            }
-            QCheckBox::indicator {
+                background-color: {color('control.check.box')};
+            }}
+            QCheckBox:hover {{
+                border: 2px solid {color('tone.value')};
+            }}
+            QCheckBox::indicator {{
                 width: 22px;
                 height: 22px;
-                border: 2px solid #616161;
+                border: 2px solid {color('text.disabled')};
                 border-radius: 4px;
-                background-color: #212121;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #00b0ff;
-                border: 2px solid #80d8ff;
-            }
+                background-color: {color('surface.input')};
+            }}
+            QCheckBox::indicator:checked {{
+                background-color: {color('control.check.fill_hover')};
+                border: 2px solid {color('control.check.text')};
+            }}
         """)
         self.chk_wiz_exp_confirmed.toggled.connect(self.on_wiz_exp_confirmed_toggled)
         # 2026-11-17 (user): Yes already runs 4) the zero pose, so 3) and 4) live in the hand panel, on one
@@ -837,28 +886,57 @@ class CalibrationWizardWidget(QWidget):
         slide_exp_layout.addLayout(content_exp_layout)
         slides[self.SLIDE_EXPOSURE] = slide_exp
 
-        # 0. Before the intrinsics: why it matters, then print the board and lay it flat.
+        # 0. Camera connection: how to plug it in, then connect from the button (2026-11-24, user).
+        slide_cc = QWidget()
+        l_cc = QVBoxLayout(slide_cc)
+        l_cc.setSpacing(16)
+        l_cc.setAlignment(Qt.AlignCenter)
+        self.lbl_cc_steps = QLabel(tr("wizard.slides.slide_camera_connect.steps"))
+        self.lbl_cc_steps.setStyleSheet(f"font-size: 16px; color: {color('text.emphasis')}; font-weight: bold;")
+        self.lbl_cc_steps.setWordWrap(True)
+        self.lbl_cc_steps.setFixedWidth(900)
+        l_cc.addWidget(self.lbl_cc_steps, alignment=Qt.AlignCenter)
+        self.btn_cc_connect = QPushButton(tr("wizard.slides.slide_camera_connect.btn_connect"))
+        self.btn_cc_connect.setMinimumSize(360, 52)
+        self.btn_cc_connect.setStyleSheet("font-weight: bold; font-size: 16px; border-radius: 6px; padding: 0 20px;")
+        set_role(self.btn_cc_connect, variant="primary")
+        self.btn_cc_connect.clicked.connect(self.connect_camera_from_wizard)
+        l_cc.addWidget(self.btn_cc_connect, alignment=Qt.AlignCenter)
+        self.lbl_cc_status = QLabel()
+        self.lbl_cc_status.setWordWrap(True)
+        self.lbl_cc_status.setAlignment(Qt.AlignCenter)
+        self.lbl_cc_status.setFixedWidth(900)
+        l_cc.addWidget(self.lbl_cc_status, alignment=Qt.AlignCenter)
+        slides[self.SLIDE_CAMERA_CONNECT] = slide_cc
+
+        # 0-1. Before the intrinsics: why it matters, then print the board and lay it flat.
         slide_prep = QWidget()
         l_prep = QVBoxLayout(slide_prep)
         l_prep.setSpacing(16)
         l_prep.setAlignment(Qt.AlignCenter)
         self.lbl_prep_notice = QLabel(tr("wizard.slides.slide_intrinsics_prep.notice"))
-        self.lbl_prep_notice.setStyleSheet("color: #ff9800; font-weight: bold; font-size: 20px;")
+        self.lbl_prep_notice.setStyleSheet("font-weight: bold; font-size: 20px;")
+        set_role(self.lbl_prep_notice, status="warning")
         self.lbl_prep_notice.setWordWrap(True)
         self.lbl_prep_notice.setAlignment(Qt.AlignCenter)
         self.lbl_prep_notice.setFixedWidth(900)
         l_prep.addWidget(self.lbl_prep_notice, alignment=Qt.AlignCenter)
         self.lbl_prep_steps = QLabel(self.intrinsics_prep_steps())
-        self.lbl_prep_steps.setStyleSheet("font-size: 16px; color: #dddddd; font-weight: bold;")
+        self.lbl_prep_steps.setStyleSheet(f"font-size: 16px; color: {color('text.emphasis')}; font-weight: bold;")
         self.lbl_prep_steps.setWordWrap(True)
         self.lbl_prep_steps.setFixedWidth(900)
         l_prep.addWidget(self.lbl_prep_steps, alignment=Qt.AlignCenter)
         self.btn_open_board = QPushButton(tr("wizard.slides.slide_intrinsics_prep.btn_open"))
         self.btn_open_board.setMinimumSize(360, 50)
-        self.btn_open_board.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; font-size: 16px; border-radius: 6px; padding: 0 20px;")
+        self.btn_open_board.setStyleSheet("font-weight: bold; font-size: 16px; border-radius: 6px; padding: 0 20px;")
+        set_role(self.btn_open_board, variant="move")
         self.btn_open_board.clicked.connect(self.open_charuco_board)
         self.btn_open_board.setEnabled(os.path.isfile(get_asset_path(self.CHARUCO_BOARD_PDF)))
         l_prep.addWidget(self.btn_open_board, alignment=Qt.AlignCenter)
+        self.checker_input = CheckerSizeInput(self.parent_app.intrinsics_calibrator)
+        self.checker_input.setFixedWidth(900)
+        self.checker_input.changed.connect(self.parent_app.on_checker_size_changed)
+        l_prep.addWidget(self.checker_input, alignment=Qt.AlignCenter)
         slides[self.SLIDE_INTRINSICS_PREP] = slide_prep
 
         # -----------------------------------------
@@ -872,7 +950,8 @@ class CalibrationWizardWidget(QWidget):
         self.t1.setVisible(False)
 
         self.lbl_skip_hint1 = QLabel(tr("wizard.slides.slide_3.skip_hint"))
-        self.lbl_skip_hint1.setStyleSheet("color: #ff5252; font-weight: bold; font-size: 20px;")
+        self.lbl_skip_hint1.setStyleSheet("font-weight: bold; font-size: 20px;")
+        set_role(self.lbl_skip_hint1, tone="guide")
         self.lbl_skip_hint1.setWordWrap(True)
         self.lbl_skip_hint1.setAlignment(Qt.AlignCenter)
         header1.addWidget(self.lbl_skip_hint1)
@@ -892,29 +971,29 @@ class CalibrationWizardWidget(QWidget):
         self.wizard_video_label.setMinimumSize(480, 300)
         # Same growth loop as the exposure feed (frames scaled to the label's size, 2026-11-12).
         self.wizard_video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.wizard_video_label.setStyleSheet("background-color: black; color: white; border: 2px solid #2d2d2d; border-radius: 8px;")
+        self.wizard_video_label.setStyleSheet(f"background-color: {color('surface.video')}; color: {color('text.strong')}; border: 2px solid {color('surface.divider')}; border-radius: 8px;")
         int_left.addWidget(self.wizard_video_label, 3)
 
         self.instr_box = QGroupBox(tr("wizard.slides.slide_3.box_guidelines"))
-        self.instr_box.setStyleSheet("QGroupBox::title { color: #448aff; font-weight: bold; font-size: 16px;}")
+        self.instr_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.section')}; font-weight: bold; font-size: 16px;}}")
         instr_layout = QVBoxLayout()
         self.lbl_inst_3_1 = QLabel(tr("wizard.slides.slide_3.inst1"))
-        self.lbl_inst_3_1.setStyleSheet("color: #dddddd; font-size: 14px; font-weight: bold;")
+        self.lbl_inst_3_1.setStyleSheet(f"color: {color('text.emphasis')}; font-size: 14px; font-weight: bold;")
         self.lbl_inst_3_1.setWordWrap(True)
         instr_layout.addWidget(self.lbl_inst_3_1)
 
         self.lbl_inst_3_2 = QLabel(tr("wizard.slides.slide_3.inst2"))
-        self.lbl_inst_3_2.setStyleSheet("color: #dddddd; font-size: 14px; font-weight: bold;")
+        self.lbl_inst_3_2.setStyleSheet(f"color: {color('text.emphasis')}; font-size: 14px; font-weight: bold;")
         self.lbl_inst_3_2.setWordWrap(True)
         instr_layout.addWidget(self.lbl_inst_3_2)
 
         self.lbl_inst_3_3 = QLabel(tr("wizard.slides.slide_3.inst3"))
-        self.lbl_inst_3_3.setStyleSheet("color: #dddddd; font-size: 14px; font-weight: bold;")
+        self.lbl_inst_3_3.setStyleSheet(f"color: {color('text.emphasis')}; font-size: 14px; font-weight: bold;")
         self.lbl_inst_3_3.setWordWrap(True)
         instr_layout.addWidget(self.lbl_inst_3_3)
 
         self.lbl_inst_3_4 = QLabel(tr("wizard.slides.slide_3.inst4"))
-        self.lbl_inst_3_4.setStyleSheet("color: #dddddd; font-size: 14px; font-weight: bold;")
+        self.lbl_inst_3_4.setStyleSheet(f"color: {color('text.emphasis')}; font-size: 14px; font-weight: bold;")
         self.lbl_inst_3_4.setWordWrap(True)
         instr_layout.addWidget(self.lbl_inst_3_4)
 
@@ -922,36 +1001,40 @@ class CalibrationWizardWidget(QWidget):
         int_left.addWidget(self.instr_box, 1)
 
         self.controls_box = QGroupBox(tr("wizard.slides.slide_3.box_controls"))
-        self.controls_box.setStyleSheet("QGroupBox::title { color: #448aff; font-weight: bold; font-size: 16px;}")
+        self.controls_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.section')}; font-weight: bold; font-size: 16px;}}")
         controls_layout = QVBoxLayout()
 
-        self.chk_int_guide = QCheckBox(tr("wizard.slides.slide_3.guide_overlay"))
+        self.chk_int_guide = ToggleSwitch(tr("wizard.slides.slide_3.guide_overlay"))
         self.chk_int_guide.setChecked(True)
-        self.chk_int_guide.setStyleSheet("color: #00e5ff; font-size: 15px; font-weight: bold;")
+        self.chk_int_guide.setStyleSheet(f"color: {color('tone.value')}; font-size: 15px; font-weight: bold;")
         self.chk_int_guide.stateChanged.connect(self.parent_app.on_guide_changed)
         controls_layout.addWidget(self.chk_int_guide)
 
         self.btn_int_capture = QPushButton(tr("wizard.slides.slide_3.btn_capture"))
         self.btn_int_capture.setMinimumHeight(45)
-        self.btn_int_capture.setStyleSheet("background-color: #1e88e5; color: white; font-size: 14px; font-weight: bold;")
+        self.btn_int_capture.setStyleSheet("font-size: 14px; font-weight: bold;")
+        set_role(self.btn_int_capture, variant="primary")
         self.btn_int_capture.clicked.connect(self.step1_capture)
         controls_layout.addWidget(self.btn_int_capture)
 
         self.btn_int_calibrate = QPushButton(tr("wizard.slides.slide_3.btn_calibrate"))
         self.btn_int_calibrate.setMinimumHeight(45)
-        self.btn_int_calibrate.setStyleSheet("background-color: #43a047; color: white; font-size: 14px; font-weight: bold;")
+        self.btn_int_calibrate.setStyleSheet("font-size: 14px; font-weight: bold;")
+        set_role(self.btn_int_calibrate, variant="run")
         self.btn_int_calibrate.clicked.connect(self.step1_run)
         controls_layout.addWidget(self.btn_int_calibrate)
 
         self.btn_int_save = QPushButton(tr("wizard.slides.slide_3.btn_save"))
         self.btn_int_save.setMinimumHeight(45)
-        self.btn_int_save.setStyleSheet("background-color: #fb8c00; color: #000000; font-size: 14px; font-weight: bold;")
+        self.btn_int_save.setStyleSheet("font-size: 14px; font-weight: bold;")
+        set_role(self.btn_int_save, variant="save")
         self.btn_int_save.clicked.connect(self.step1_save)
         controls_layout.addWidget(self.btn_int_save)
 
         self.btn_int_reset = QPushButton(tr("wizard.slides.slide_3.btn_reset"))
         self.btn_int_reset.setMinimumHeight(35)
-        self.btn_int_reset.setStyleSheet("background-color: #546e7a; color: white; font-weight: bold; font-size: 13px;")
+        self.btn_int_reset.setStyleSheet("font-weight: bold; font-size: 13px;")
+        set_role(self.btn_int_reset, variant="neutral")
         self.btn_int_reset.clicked.connect(self.parent_app.reset_intrinsics_captures)
         controls_layout.addWidget(self.btn_int_reset)
 
@@ -960,16 +1043,16 @@ class CalibrationWizardWidget(QWidget):
         int_right = QVBoxLayout()
 
         self.stats_box2 = QGroupBox(tr("wizard.slides.slide_3.box_stats"))
-        self.stats_box2.setStyleSheet("QGroupBox::title { color: #448aff; font-weight: bold; font-size: 16px;}")
+        self.stats_box2.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.section')}; font-weight: bold; font-size: 16px;}}")
         stats_layout2 = QHBoxLayout()
         self.lbl_captured = QLabel()
         self.set_status(self.lbl_captured, "wizard.st.int_captured", frames=0)
         self.lbl_captured.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        self.lbl_captured.setStyleSheet("color: #448aff;")
+        set_role(self.lbl_captured, tone="section")
 
         self.lbl_temp = QLabel(self.parent_app.get_temp_label_text())
         self.lbl_temp.setFont(QFont("Segoe UI", 13, QFont.Bold))
-        self.lbl_temp.setStyleSheet("color: #fb8c00;")
+        set_role(self.lbl_temp, tone="value")
 
         stats_layout2.addWidget(self.lbl_captured)
         stats_layout2.addStretch()
@@ -979,9 +1062,14 @@ class CalibrationWizardWidget(QWidget):
         self.lbl_step1_status = QLabel()
         self.set_status(self.lbl_step1_status, "wizard.st.int_waiting")
         self.lbl_step1_status.setAlignment(Qt.AlignCenter)
-        self.lbl_step1_status.setStyleSheet("color: #aaaaaa; font-weight: bold; font-size: 16px;")
+        self.lbl_step1_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+        set_role(self.lbl_step1_status, status="idle")
 
         int_right.addWidget(self.stats_box2)
+        self.lbl_int_hint = QLabel()
+        self.lbl_int_hint.setWordWrap(True)
+        self.lbl_int_hint.setStyleSheet("font-weight: bold; font-size: 14px;")
+        int_right.addWidget(self.lbl_int_hint)
         int_right.addWidget(self.controls_box)
         int_right.addStretch()
         int_right.addWidget(self.lbl_step1_status)
@@ -1007,52 +1095,49 @@ class CalibrationWizardWidget(QWidget):
         self.t2.setVisible(False)
 
         self.d2 = QLabel(tr("wizard.slides.slide_4.inst1"))
-        self.d2.setStyleSheet("font-size: 16px; color: #dddddd;")
+        self.d2.setStyleSheet(f"font-size: 16px; color: {color('text.emphasis')};")
         self.d2.setWordWrap(True)
         self.d2.setAlignment(Qt.AlignCenter)
         l2.addWidget(self.d2)
 
-        self.lbl_step2_status = QLabel()
-        self.set_status(self.lbl_step2_status, "wizard.st.waiting")
-        self.lbl_step2_status.setAlignment(Qt.AlignCenter)
-        self.lbl_step2_status.setStyleSheet("color: #aaaaaa; font-size: 16px; font-weight: bold;")
-        l2.addWidget(self.lbl_step2_status)
+        self.lbl_step3_status = QLabel()
+        self.set_status(self.lbl_step3_status, "wizard.st.waiting")
+        self.lbl_step3_status.setAlignment(Qt.AlignCenter)
+        self.lbl_step3_status.setStyleSheet("font-size: 16px; font-weight: bold;")
+        set_role(self.lbl_step3_status, status="idle")
+        l2.addWidget(self.lbl_step3_status)
 
-        # Question Label (Centered, Yellow, Bold)
-        self.lbl_bracket_query = QLabel(tr("wizard.slides.slide_4.additional_bracket_query"))
-        self.lbl_bracket_query.setStyleSheet("font-size: 18px; font-weight: bold; color: #ffd700; margin-top: 10px; margin-bottom: 5px;")
-        self.lbl_bracket_query.setAlignment(Qt.AlignCenter)
-        # 2026-11-17 (user): bracket question on the left, robot connection on the right (no scrolling).
+        # 2026-11-17 (user): bracket choice on the left, robot connection on the right (no scrolling).
+        # 2026-11-20 (user): no question label; the two buttons say where the camera is mounted.
         bracket_col = QVBoxLayout()
-        bracket_col.addWidget(self.lbl_bracket_query)
 
         # 2-Column Image + Radio Button Layout
         bracket_layout = QHBoxLayout()
         bracket_layout.setAlignment(Qt.AlignCenter)
         bracket_layout.setSpacing(40)  # Generous spacing between columns
 
-        rdo_style = """
-            QRadioButton {
-                background-color: #2a2a2a;
-                color: #ffffff;
-                border: 2px solid #444444;
+        rdo_style = f"""
+            QRadioButton {{
+                background-color: {color('surface.raised')};
+                color: {color('text.strong')};
+                border: 2px solid {color('surface.border_strong')};
                 border-radius: 6px;
                 padding: 8px 30px;
                 font-size: 15px;
                 font-weight: bold;
-            }
-            QRadioButton::indicator {
+            }}
+            QRadioButton::indicator {{
                 width: 0px;
                 height: 0px;
-            }
-            QRadioButton:checked {
-                background-color: #1e88e5;
-                color: #ffffff;
-                border: 2px solid #1e88e5;
-            }
-            QRadioButton:hover {
-                border: 2px solid #448aff;
-            }
+            }}
+            QRadioButton:checked {{
+                background-color: {color('variant.primary.bg')};
+                color: {color('text.strong')};
+                border: 2px solid {color('variant.primary.bg')};
+            }}
+            QRadioButton:hover {{
+                border: 2px solid {color('tone.section')};
+            }}
         """
 
         # Left Column: Yes (Additional Bracket)
@@ -1067,7 +1152,7 @@ class CalibrationWizardWidget(QWidget):
         else:
             img_yes.setText("[additional_head_bracket.png not found]")
         img_yes.setAlignment(Qt.AlignCenter)
-        img_yes.setStyleSheet("border: 1px solid #444444; border-radius: 4px; background-color: #1e1e1e;")
+        img_yes.setStyleSheet(f"border: 1px solid {color('surface.border_strong')}; border-radius: 4px; background-color: {color('surface.input')};")
         col_yes.addWidget(img_yes)
 
         self.rdo_bracket_yes = QRadioButton(tr("wizard.slides.slide_4.yes"))
@@ -1086,7 +1171,7 @@ class CalibrationWizardWidget(QWidget):
         else:
             img_no.setText("[standard_head_bracket.png not found]")
         img_no.setAlignment(Qt.AlignCenter)
-        img_no.setStyleSheet("border: 1px solid #444444; border-radius: 4px; background-color: #1e1e1e;")
+        img_no.setStyleSheet(f"border: 1px solid {color('surface.border_strong')}; border-radius: 4px; background-color: {color('surface.input')};")
         col_no.addWidget(img_no)
 
         self.rdo_bracket_no = QRadioButton(tr("wizard.slides.slide_4.no"))
@@ -1107,7 +1192,7 @@ class CalibrationWizardWidget(QWidget):
         self.rdo_bracket_no.toggled.connect(self.on_bracket_radio_changed)
 
         self.conn_box = QGroupBox(tr("wizard.slides.slide_4.box_title"))
-        self.conn_box.setStyleSheet("QGroupBox::title { color: #448aff; font-weight: bold; font-size: 16px;}")
+        self.conn_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.section')}; font-weight: bold; font-size: 16px;}}")
         self.conn_box.setFixedWidth(560)
         conn_layout = QVBoxLayout()
         conn_layout.setSpacing(10)
@@ -1122,7 +1207,8 @@ class CalibrationWizardWidget(QWidget):
         self.btn_ip_upc = QPushButton(tr("wizard.slides.slide_4.btn_upc"))
         self.btn_ip_external = QPushButton(tr("wizard.slides.slide_4.btn_external"))
         for btn in (self.btn_ip_upc, self.btn_ip_external):
-            btn.setStyleSheet("background-color: #2b5278; color: white; font-weight: bold; font-size: 14px; padding: 6px 12px; border-radius: 4px;")
+            btn.setStyleSheet("font-weight: bold; font-size: 14px; padding: 6px 12px; border-radius: 4px;")
+            set_role(btn, variant="move")
             where_row.addWidget(btn)
         self.btn_ip_upc.clicked.connect(lambda: self.wizard_ip_input.setText(UPC_ROBOT_ADDRESS))
         self.btn_ip_external.clicked.connect(self.ask_external_robot_ip)
@@ -1136,15 +1222,16 @@ class CalibrationWizardWidget(QWidget):
         is_sim_or_ui = self.parent_app.ui_only or getattr(self.parent_app.core.observer, 'sim', False)
         default_ip = f"127.0.0.1:{ROBOT_PORT}" if is_sim_or_ui else UPC_ROBOT_ADDRESS
         self.wizard_ip_input = QLineEdit(default_ip)
-        self.wizard_ip_input.setStyleSheet("background-color: #2a2a2a; color: white; border: 1px solid #444; border-radius: 4px; padding: 6px; font-size: 15px;")
+        self.wizard_ip_input.setStyleSheet(f"background-color: {color('surface.raised')}; color: {color('text.strong')}; border: 1px solid {color('surface.border_strong')}; border-radius: 4px; padding: 6px; font-size: 15px;")
         ip_row.addWidget(self.wizard_ip_input)
         conn_layout.addLayout(ip_row)
 
         connect_row = QHBoxLayout()
         self.btn_wizard_connect = QPushButton(tr("wizard.btn_connect"))
         self.btn_wizard_connect.setMinimumWidth(160)
-        self.btn_wizard_connect.setStyleSheet("background-color: #1e88e5; color: #ffffff; font-weight: bold; padding: 8px 16px; font-size: 15px;")
-        self.btn_wizard_connect.clicked.connect(self.step2_connect)
+        self.btn_wizard_connect.setStyleSheet("font-weight: bold; padding: 8px 16px; font-size: 15px;")
+        set_role(self.btn_wizard_connect, variant="primary")
+        self.btn_wizard_connect.clicked.connect(self.step3_connect)
         connect_row.addWidget(self.btn_wizard_connect)
 
         self.wizard_chk_head = QCheckBox("Head")
@@ -1178,21 +1265,23 @@ class CalibrationWizardWidget(QWidget):
         self.lbl_step7_status = QLabel()
         self.set_status(self.lbl_step7_status, "wizard.st.waiting")
         self.lbl_step7_status.setAlignment(Qt.AlignCenter)
-        self.lbl_step7_status.setStyleSheet("color: #aaaaaa; font-size: 16px; font-weight: bold;")
+        self.lbl_step7_status.setStyleSheet("font-size: 16px; font-weight: bold;")
+        set_role(self.lbl_step7_status, status="idle")
         l3_2.addWidget(self.lbl_step7_status)
 
         # Poses 1 and 2 are made by hand, so the teaching button is explained above the steps.
         self.teach_box = QGroupBox(tr("wizard.slides.slide_6.teach_title"))
-        self.teach_box.setStyleSheet("QGroupBox::title { color: #448aff; font-weight: bold; font-size: 16px;}")
+        self.teach_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.section')}; font-weight: bold; font-size: 16px;}}")
         teach_layout = QHBoxLayout(self.teach_box)
         teach_layout.setSpacing(15)
         self.lbl_teach = QLabel(tr("wizard.slides.slide_6.teach_desc"))
-        self.lbl_teach.setStyleSheet("font-size: 15px; color: #dddddd; font-weight: bold;")
+        self.lbl_teach.setStyleSheet(f"font-size: 15px; color: {color('text.emphasis')}; font-weight: bold;")
         self.lbl_teach.setWordWrap(True)
         teach_layout.addWidget(self.lbl_teach, 1)
         self.btn_how_to_move = QPushButton(tr("wizard.slides.slide_6.btn_how_to_move"))
         self.btn_how_to_move.setMinimumSize(320, 56)
-        self.btn_how_to_move.setStyleSheet("background-color: #448aff; color: white; font-weight: bold; font-size: 17px; border-radius: 6px; padding: 0 15px;")
+        self.btn_how_to_move.setStyleSheet("font-weight: bold; font-size: 17px; border-radius: 6px; padding: 0 15px;")
+        set_role(self.btn_how_to_move, variant="move")
         self.btn_how_to_move.clicked.connect(self.show_how_to_move_arms_dialog)
         teach_layout.addWidget(self.btn_how_to_move)
         l3_2.addWidget(self.teach_box)
@@ -1202,7 +1291,7 @@ class CalibrationWizardWidget(QWidget):
         steps = QGridLayout()
         steps.setHorizontalSpacing(15)
         steps.setVerticalSpacing(8)
-        text_style = "font-size: 15px; color: #ffffff; font-weight: bold; padding-top: 12px;"
+        text_style = f"font-size: 15px; color: {color('text.strong')}; font-weight: bold; padding-top: 12px;"
         self.lbl_p1 = QLabel(tr("wizard.slides.slide_6.inst1"))
         self.lbl_p2 = QLabel(tr("wizard.slides.slide_6.inst2"))
         self.lbl_p3 = QLabel(tr("wizard.slides.slide_6.inst3"))
@@ -1213,7 +1302,8 @@ class CalibrationWizardWidget(QWidget):
             header = QHBoxLayout()
             header.setSpacing(10)
             number = QLabel(str(column + 1))
-            number.setStyleSheet("font-size: 34px; color: #ffd700; font-weight: bold;")
+            number.setStyleSheet("font-size: 34px; font-weight: bold;")
+            set_role(number, tone="headline")
             number.setAlignment(Qt.AlignTop)
             header.addWidget(number)
             header.addWidget(lbl, 1)
@@ -1223,24 +1313,24 @@ class CalibrationWizardWidget(QWidget):
         shoulder_col = QVBoxLayout()
         shoulder_col.setSpacing(6)
         shoulder_col.addWidget(self.image_label("img/offset_reset_pose_shoulder_roll.png", 330, 250))
-        self.lbl_p1_warn = self.caption_label(tr("wizard.slides.slide_6.shoulder_warn"),
-                                              "font-size: 14px; color: #ff5252; font-weight: bold;")
+        self.lbl_p1_warn = self.caption_label(tr("wizard.slides.slide_6.shoulder_warn"), tone="guide")
         shoulder_col.addWidget(self.lbl_p1_warn)
         steps.addLayout(shoulder_col, 1, 0, Qt.AlignTop)
         steps.addWidget(self.image_label("img/offset_reset_pose_elbow.png", 330, 250), 1, 1, Qt.AlignTop)
 
-        self.btn_step3_reset = QPushButton(tr("wizard.slides.slide_6.btn_reset"))
-        self.btn_step3_reset.setMinimumHeight(56)
-        self.btn_step3_reset.setStyleSheet("background-color: #e53935; color: white; font-weight: bold; font-size: 17px; border-radius: 6px; padding: 0 15px;")
-        self.btn_step3_reset.clicked.connect(self.step3_reset)
-        steps.addWidget(self.btn_step3_reset, 1, 2, Qt.AlignTop)
+        self.btn_wizard_home_reset = QPushButton(tr("wizard.slides.slide_6.btn_reset"))
+        self.btn_wizard_home_reset.setMinimumHeight(56)
+        self.btn_wizard_home_reset.setStyleSheet("font-weight: bold; font-size: 17px; border-radius: 6px; padding: 0 15px;")
+        set_role(self.btn_wizard_home_reset, variant="danger")
+        self.btn_wizard_home_reset.clicked.connect(self.wizard_home_reset)
+        steps.addWidget(self.btn_wizard_home_reset, 1, 2, Qt.AlignTop)
         l3_2.addLayout(steps)
         l3_2.addStretch()
 
         slides[self.SLIDE_HOME_OFFSET] = slide3_2
 
         # -----------------------------------------
-        # Slide 7: 4. Calibration Start (Unified Step 1 + Step 2)
+        # Slide 7: 4. Calibration Start (Unified Step 1 + Step 3)
         # -----------------------------------------
         slide4 = QWidget()
         l4 = QVBoxLayout(slide4)
@@ -1252,7 +1342,7 @@ class CalibrationWizardWidget(QWidget):
 
         d4_layout = QVBoxLayout()
         self.d4_step1 = QLabel(tr("wizard.slides.slide_7.desc"))
-        self.d4_step1.setStyleSheet("font-size: 16px; color: #ffffff; font-weight: bold;")
+        self.d4_step1.setStyleSheet(f"font-size: 16px; color: {color('text.strong')}; font-weight: bold;")
         self.d4_step1.setWordWrap(True)
         self.d4_step1.setAlignment(Qt.AlignCenter)
         d4_layout.addWidget(self.d4_step1)
@@ -1262,17 +1352,31 @@ class CalibrationWizardWidget(QWidget):
         self.run_progress.layout().setContentsMargins(120, 0, 120, 0)
         l4.addWidget(self.run_progress)
 
+        # 2026-11-24 (user): what each stage found worth a look, under the line (sequences/run_warnings.py).
+        self.lbl_run_warnings = QLabel()
+        self.lbl_run_warnings.setWordWrap(True)
+        self.lbl_run_warnings.setAlignment(Qt.AlignCenter)
+        self.lbl_run_warnings.setStyleSheet("font-size: 14px; font-weight: bold;")
+        set_role(self.lbl_run_warnings, status="warning")
+        self.lbl_run_warnings.setVisible(False)
+        # 2026-11-24 (user): a click shows the log lines behind the cautions.
+        self.lbl_run_warnings.setCursor(Qt.PointingHandCursor)
+        self.lbl_run_warnings.mousePressEvent = lambda _event: self.show_run_warning_log()
+        l4.addWidget(self.lbl_run_warnings)
+
         self.lbl_step4_status = QLabel()
         self.set_status(self.lbl_step4_status, "wizard.st.waiting")
         self.lbl_step4_status.setAlignment(Qt.AlignCenter)
-        self.lbl_step4_status.setStyleSheet("color: #aaaaaa; font-size: 16px; font-weight: bold;")
+        self.lbl_step4_status.setStyleSheet("font-size: 16px; font-weight: bold;")
+        set_role(self.lbl_step4_status, status="idle")
         l4.addWidget(self.lbl_step4_status)
 
         action_row4 = QHBoxLayout()
         self.btn_start_unified = QPushButton(tr("wizard.btn_start_calibration"))
         self.btn_start_unified.setMinimumHeight(50)
         self.btn_start_unified.setMinimumWidth(260)
-        self.btn_start_unified.setStyleSheet("background-color: #43a047; color: white; font-weight: bold; font-size: 18px; border-radius: 6px; padding: 0 15px;")
+        self.btn_start_unified.setStyleSheet("font-weight: bold; font-size: 18px; border-radius: 6px; padding: 0 15px;")
+        set_role(self.btn_start_unified, variant="run")
         self.btn_start_unified.clicked.connect(self.start_unified_calibration)
 
         action_row4.addStretch()
@@ -1281,7 +1385,7 @@ class CalibrationWizardWidget(QWidget):
         l4.addLayout(action_row4)
 
         self.aux_box4 = QGroupBox(tr("wizard.safety_title"))
-        self.aux_box4.setStyleSheet("QGroupBox::title { color: #448aff; font-weight: bold; font-size: 15px;}")
+        self.aux_box4.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.section')}; font-weight: bold; font-size: 15px;}}")
         self.aux_box4.setFixedWidth(640)
         aux_layout4 = QVBoxLayout()
         aux_layout4.setSpacing(10)
@@ -1289,11 +1393,13 @@ class CalibrationWizardWidget(QWidget):
         feed_row = QHBoxLayout()
         feed_row.addStretch()
         self.feed_desc = QLabel(tr("wizard.slides.slide_7.feed_desc"))
-        self.feed_desc.setStyleSheet("font-size: 14px; color: #ffd700; font-weight: bold;")
+        self.feed_desc.setStyleSheet("font-size: 14px; font-weight: bold;")
+        set_role(self.feed_desc, tone="headline")
         feed_row.addWidget(self.feed_desc)
         self.btn_feed4 = QPushButton(tr("wizard.btn_open_feed"))
         self.btn_feed4.setMinimumWidth(160)
-        self.btn_feed4.setStyleSheet("background-color: #fb8c00; color: #000000; font-weight: bold; font-size: 14px; padding: 6px 14px; border-radius: 4px;")
+        self.btn_feed4.setStyleSheet("font-weight: bold; font-size: 14px; padding: 6px 14px; border-radius: 4px;")
+        set_role(self.btn_feed4, variant="save")
         self.btn_feed4.clicked.connect(self.parent_app.toggle_camera_feed_dialog)
         feed_row.addWidget(self.btn_feed4)
         aux_layout4.addLayout(feed_row)
@@ -1301,11 +1407,13 @@ class CalibrationWizardWidget(QWidget):
         stop_row = QHBoxLayout()
         stop_row.addStretch()
         self.stop_desc = QLabel(tr("wizard.slides.slide_7.stop_desc"))
-        self.stop_desc.setStyleSheet("font-size: 14px; color: #ff5252; font-weight: bold;")
+        self.stop_desc.setStyleSheet("font-size: 14px; font-weight: bold;")
+        set_role(self.stop_desc, tone="guide")
         stop_row.addWidget(self.stop_desc)
         self.btn_stop4 = QPushButton(tr("wizard.btn_stop_motion"))
         self.btn_stop4.setMinimumWidth(160)
-        self.btn_stop4.setStyleSheet("background-color: #e53935; color: white; font-weight: bold; font-size: 14px; padding: 6px 14px; border-radius: 4px;")
+        self.btn_stop4.setStyleSheet("font-weight: bold; font-size: 14px; padding: 6px 14px; border-radius: 4px;")
+        set_role(self.btn_stop4, variant="danger")
         self.btn_stop4.clicked.connect(self.stop_unified_calibration)
         stop_row.addWidget(self.btn_stop4)
         aux_layout4.addLayout(stop_row)
@@ -1327,7 +1435,7 @@ class CalibrationWizardWidget(QWidget):
         self.t6.setVisible(False)
 
         self.d6 = QLabel(tr("wizard.slides.slide_8.desc"))
-        self.d6.setStyleSheet("font-size: 16px; color: #dddddd;")
+        self.d6.setStyleSheet(f"font-size: 16px; color: {color('text.emphasis')};")
         self.d6.setWordWrap(True)
         self.d6.setAlignment(Qt.AlignCenter)
         l6.addWidget(self.d6)
@@ -1335,7 +1443,8 @@ class CalibrationWizardWidget(QWidget):
         self.lbl_step6_status = QLabel()
         self.set_status(self.lbl_step6_status, "wizard.st.waiting")
         self.lbl_step6_status.setAlignment(Qt.AlignCenter)
-        self.lbl_step6_status.setStyleSheet("color: #aaaaaa; font-size: 16px; font-weight: bold;")
+        self.lbl_step6_status.setStyleSheet("font-size: 16px; font-weight: bold;")
+        set_role(self.lbl_step6_status, status="idle")
         l6.addWidget(self.lbl_step6_status)
 
         apply_row = QHBoxLayout()
@@ -1351,7 +1460,7 @@ class CalibrationWizardWidget(QWidget):
         apply_row.addWidget(img_apply)
 
         self.apply_instructions_box = QGroupBox(tr("wizard.slides.slide_8.box_title"))
-        self.apply_instructions_box.setStyleSheet("QGroupBox::title { color: #448aff; font-weight: bold; font-size: 16px;}")
+        self.apply_instructions_box.setStyleSheet(f"QGroupBox::title {{ color: {color('tone.section')}; font-weight: bold; font-size: 16px;}}")
         # Wider lines: at its own width the four steps wrapped to 3-4 lines and the slide no longer fit a
         # maximized 1920x1080 window (2026-11-12).
         self.apply_instructions_box.setMinimumWidth(640)
@@ -1359,24 +1468,14 @@ class CalibrationWizardWidget(QWidget):
         apply_instr_layout.setSpacing(8)
 
         self.lbl_apply1 = QLabel(tr("wizard.slides.slide_8.inst1"))
-        self.lbl_apply1.setStyleSheet("font-size: 14px; color: #dddddd; font-weight: bold;")
+        self.lbl_apply1.setStyleSheet(f"font-size: 14px; color: {color('text.emphasis')}; font-weight: bold;")
         self.lbl_apply1.setWordWrap(True)
         apply_instr_layout.addWidget(self.lbl_apply1)
 
         self.lbl_apply2 = QLabel(tr("wizard.slides.slide_8.inst2"))
-        self.lbl_apply2.setStyleSheet("font-size: 14px; color: #dddddd; font-weight: bold;")
+        self.lbl_apply2.setStyleSheet(f"font-size: 14px; color: {color('text.emphasis')}; font-weight: bold;")
         self.lbl_apply2.setWordWrap(True)
         apply_instr_layout.addWidget(self.lbl_apply2)
-
-        self.lbl_apply3 = QLabel(tr("wizard.slides.slide_8.inst3"))
-        self.lbl_apply3.setStyleSheet("font-size: 14px; color: #dddddd; font-weight: bold;")
-        self.lbl_apply3.setWordWrap(True)
-        apply_instr_layout.addWidget(self.lbl_apply3)
-
-        self.lbl_apply4 = QLabel(tr("wizard.slides.slide_8.inst4"))
-        self.lbl_apply4.setStyleSheet("font-size: 14px; color: #dddddd; font-weight: bold;")
-        self.lbl_apply4.setWordWrap(True)
-        apply_instr_layout.addWidget(self.lbl_apply4)
 
         self.apply_instructions_box.setLayout(apply_instr_layout)
         apply_row.addWidget(self.apply_instructions_box)
@@ -1387,39 +1486,24 @@ class CalibrationWizardWidget(QWidget):
         btn_container = QVBoxLayout()
         btn_container.setSpacing(10)
 
-        # Row 0: Rollback / New Offset Zero Pose (same moves as the Step 2 apply dialog's "Move to Zero")
+        # Row 0: Rollback / New Offset Zero Pose (same moves as the Step 3 apply dialog's "Move to Zero")
         row0_layout = QHBoxLayout()
         row0_layout.setSpacing(15)
 
         self.btn_rollback_zero = QPushButton(tr("wizard.slides.slide_8.btn_rollback_zero"))
         self.btn_rollback_zero.setMinimumHeight(40)
-        self.btn_rollback_zero.setStyleSheet("background-color: #546e7a; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
+        self.btn_rollback_zero.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
+        set_role(self.btn_rollback_zero, variant="neutral")
         self.btn_rollback_zero.clicked.connect(lambda: self.wizard_move_zero("baseline"))
         row0_layout.addWidget(self.btn_rollback_zero)
 
         self.btn_new_offset_zero = QPushButton(tr("wizard.slides.slide_8.btn_new_offset_zero"))
         self.btn_new_offset_zero.setMinimumHeight(40)
-        self.btn_new_offset_zero.setStyleSheet("background-color: #fb8c00; color: #000000; font-weight: bold; font-size: 15px; border-radius: 6px;")
+        self.btn_new_offset_zero.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
+        set_role(self.btn_new_offset_zero, variant="save")
         self.btn_new_offset_zero.clicked.connect(lambda: self.wizard_move_zero("optimized"))
         row0_layout.addWidget(self.btn_new_offset_zero)
         btn_container.addLayout(row0_layout)
-
-        # Row 1: Rollback / New Offset Preview Buttons
-        row1_layout = QHBoxLayout()
-        row1_layout.setSpacing(15)
-
-        self.btn_rollback_preview = QPushButton(tr("wizard.slides.slide_8.btn_rollback_preview"))
-        self.btn_rollback_preview.setMinimumHeight(40)
-        self.btn_rollback_preview.setStyleSheet("background-color: #546e7a; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
-        self.btn_rollback_preview.clicked.connect(lambda: self.wizard_move_check("baseline"))
-        row1_layout.addWidget(self.btn_rollback_preview)
-
-        self.btn_new_offset_preview = QPushButton(tr("wizard.slides.slide_8.btn_new_offset_preview"))
-        self.btn_new_offset_preview.setMinimumHeight(40)
-        self.btn_new_offset_preview.setStyleSheet("background-color: #fb8c00; color: #000000; font-weight: bold; font-size: 15px; border-radius: 6px;")
-        self.btn_new_offset_preview.clicked.connect(lambda: self.wizard_move_check("optimized"))
-        row1_layout.addWidget(self.btn_new_offset_preview)
-        btn_container.addLayout(row1_layout)
 
         # Row 2: Rollback Joint / Apply New Offset Buttons
         row2_layout = QHBoxLayout()
@@ -1427,13 +1511,15 @@ class CalibrationWizardWidget(QWidget):
 
         self.btn_rollback_joint = QPushButton(tr("wizard.slides.slide_8.btn_rollback_joint"))
         self.btn_rollback_joint.setMinimumHeight(45)
-        self.btn_rollback_joint.setStyleSheet("background-color: #e53935; color: white; font-weight: bold; font-size: 16px; border-radius: 6px;")
+        self.btn_rollback_joint.setStyleSheet("font-weight: bold; font-size: 16px; border-radius: 6px;")
+        set_role(self.btn_rollback_joint, variant="danger")
         self.btn_rollback_joint.clicked.connect(lambda: self.wizard_apply_offset("baseline"))
         row2_layout.addWidget(self.btn_rollback_joint)
 
         self.btn_apply_new_offset = QPushButton(tr("wizard.slides.slide_8.btn_apply_new_offset"))
         self.btn_apply_new_offset.setMinimumHeight(45)
-        self.btn_apply_new_offset.setStyleSheet("background-color: #43a047; color: white; font-weight: bold; font-size: 16px; border-radius: 6px;")
+        self.btn_apply_new_offset.setStyleSheet("font-weight: bold; font-size: 16px; border-radius: 6px;")
+        set_role(self.btn_apply_new_offset, variant="apply")
         self.btn_apply_new_offset.clicked.connect(lambda: self.wizard_apply_offset("optimized"))
         row2_layout.addWidget(self.btn_apply_new_offset)
         btn_container.addLayout(row2_layout)
@@ -1443,13 +1529,69 @@ class CalibrationWizardWidget(QWidget):
         self.lbl_wiz_opt_locked = QLabel(tr("dialogs.apply_home_offset.opt_locked"))
         self.lbl_wiz_opt_locked.setWordWrap(True)
         self.lbl_wiz_opt_locked.setAlignment(Qt.AlignCenter)
-        self.lbl_wiz_opt_locked.setStyleSheet("color: #ff9800; font-weight: bold; font-size: 14px;")
+        self.lbl_wiz_opt_locked.setStyleSheet("font-weight: bold; font-size: 14px;")
+        set_role(self.lbl_wiz_opt_locked, status="warning")
         btn_container.addWidget(self.lbl_wiz_opt_locked)
 
         l6.addLayout(btn_container)
-        self.refresh_apply_gate()
 
         slides[self.SLIDE_APPLY] = slide6
+
+        # 2026-11-24 (user): the check pose has a slide of its own, before the zero pose and the apply.
+        slide_check = QWidget()
+        lc = QVBoxLayout(slide_check)
+        lc.setAlignment(Qt.AlignCenter)
+        lc.setSpacing(14)
+        self.lbl_check_desc = QLabel(tr("wizard.slides.slide_check_pose.desc"))
+        self.lbl_check_desc.setStyleSheet(f"font-size: 16px; color: {color('text.emphasis')}; font-weight: bold;")
+        self.lbl_check_desc.setWordWrap(True)
+        self.lbl_check_desc.setAlignment(Qt.AlignCenter)
+        lc.addWidget(self.lbl_check_desc)
+        self.lbl_check_status = QLabel()
+        self.set_status(self.lbl_check_status, "wizard.st.waiting")
+        self.lbl_check_status.setAlignment(Qt.AlignCenter)
+        self.lbl_check_status.setStyleSheet("font-size: 16px; font-weight: bold;")
+        set_role(self.lbl_check_status, status="idle")
+        lc.addWidget(self.lbl_check_status)
+
+        check_row = QHBoxLayout()
+        check_row.setSpacing(15)
+        self.btn_rollback_preview = QPushButton(tr("wizard.slides.slide_8.btn_rollback_preview"))
+        self.btn_rollback_preview.setStyleSheet("font-weight: bold; font-size: 16px; border-radius: 6px;")
+        set_role(self.btn_rollback_preview, variant="neutral")
+        self.btn_rollback_preview.clicked.connect(lambda: self.wizard_move_check("baseline"))
+        self.btn_new_offset_preview = QPushButton(tr("wizard.slides.slide_8.btn_new_offset_preview"))
+        self.btn_new_offset_preview.setStyleSheet("font-weight: bold; font-size: 16px; border-radius: 6px;")
+        set_role(self.btn_new_offset_preview, variant="save")
+        self.btn_new_offset_preview.clicked.connect(lambda: self.wizard_move_check("optimized"))
+        for btn in (self.btn_rollback_preview, self.btn_new_offset_preview):
+            btn.setMinimumSize(320, 52)
+            check_row.addWidget(btn)
+        lc.addLayout(check_row)
+
+        self.lbl_check_gap_hint = QLabel(tr("wizard.slides.slide_check_pose.gap_hint"))
+        self.lbl_check_gap_hint.setStyleSheet(f"font-size: 14px; color: {color('text.secondary')};")
+        self.lbl_check_gap_hint.setAlignment(Qt.AlignCenter)
+        lc.addWidget(self.lbl_check_gap_hint)
+        gap_row = QHBoxLayout()
+        gap_row.setSpacing(15)
+        self.btn_check_gather = QPushButton(tr("wizard.step6.btn_gather"))
+        self.btn_check_spread = QPushButton(tr("wizard.step6.btn_spread"))
+        for btn, direction in ((self.btn_check_gather, "gather"), (self.btn_check_spread, "spread")):
+            btn.setMinimumSize(200, 52)
+            # Held = the running colour with a white edge, so the operator sees the arms move only while pressed (user, 2026-11-25).
+            btn.setStyleSheet(f"QPushButton {{ background-color: {color('variant.move.bg')}; color: {color('text.strong')}; font-weight: bold; font-size: 22px; "
+                              "border-radius: 6px; border: 2px solid transparent; } "
+                              f"QPushButton:pressed {{ background-color: {color('status.running')}; border: 2px solid {color('text.strong')}; }} "
+                              # Without this a disabled one kept the move colour and looked live (2026-12-11, v1.3).
+                              f"QPushButton:disabled {{ background-color: {color('surface.disabled')}; color: {color('text.disabled')}; }}")
+            btn.pressed.connect(lambda d=direction: self.start_check_gap(d))
+            btn.released.connect(self.release_check_gap)
+            btn.setEnabled(False)
+            gap_row.addWidget(btn)
+        lc.addLayout(gap_row)
+        slides[self.SLIDE_CHECK_POSE] = slide_check
+        self.refresh_apply_gate()
 
         if sorted(slides) != list(range(self.SLIDE_COUNT)):
             raise RuntimeError(f"Wizard slides do not match SLIDE_* order: built {sorted(slides)}")
@@ -1490,14 +1632,50 @@ class CalibrationWizardWidget(QWidget):
         except Exception:
             return None
 
+    def refresh_camera_connect(self):
+        """Camera slide: connected or not, the model / S/N and its intrinsics; Next once a camera is open."""
+        if not hasattr(self, "lbl_cc_status"):
+            return
+        info = self.camera_info()
+        if getattr(self.parent_app, "ui_only", False):
+            text, status, done = tr("wizard.slides.slide_camera_connect.st_ui_only"), "idle", True
+        elif info and info.get("running", True):
+            registered, _ = self.parent_app.camera_serial_status(info)
+            text = tr("wizard.slides.slide_camera_connect.st_connected",
+                      model=info.get("device_name") or info.get("camera_model") or "?",
+                      serial=info.get("serial_number") or "?", intrinsics=registered)
+            status, done = "success", True
+        else:
+            text, status, done = tr("wizard.slides.slide_camera_connect.st_not_connected"), "warning", False
+        self.lbl_cc_status.setText(text)
+        set_role(self.lbl_cc_status, status=status)
+        # 2026-11-24 (user): no second connect while one camera is open; it comes back once the camera is lost.
+        self.btn_cc_connect.setEnabled(not getattr(self.parent_app, "ui_only", False) and not done)
+        self.step_completed[self.SLIDE_CAMERA_CONNECT] = done
+
+    def connect_camera_from_wizard(self):
+        # The connect blocks the GUI thread for a few seconds; show the state before it starts.
+        self.lbl_cc_status.setText(tr("wizard.slides.slide_camera_connect.st_connecting"))
+        self.lbl_cc_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+        set_role(self.lbl_cc_status, status="running")
+        set_button_busy(self.btn_cc_connect, True)
+        QApplication.processEvents()
+        self.parent_app.reconnect_camera(show_dialog=False)
+        set_button_busy(self.btn_cc_connect, False)   # refresh_camera_connect decides whether it is enabled
+        self.refresh_camera_connect()
+        self.update_navigation(self.stacked_widget.currentIndex())
+        if not self.step_completed[self.SLIDE_CAMERA_CONNECT]:
+            self.parent_app.show_camera_failed(tr("wizard.slides.slide_camera_connect.failed_msg"), self)
+
     def refresh_intrinsics_serial_status(self):
         """Intrinsics slide: the same registered / not registered line as the Camera tab header."""
         if not hasattr(self, "lbl_int_serial_status"):
             return
         info = self.camera_info()
-        text, color = self.parent_app.camera_serial_status(info) if info else ("", "#9e9e9e")
+        text, status = self.parent_app.camera_serial_status(info) if info else ("", "idle")
         self.lbl_int_serial_status.setText(text)
-        self.lbl_int_serial_status.setStyleSheet(f"color: {color}; font-weight: bold; font-size: 16px;")
+        self.lbl_int_serial_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+        set_role(self.lbl_int_serial_status, status=status)
 
     def show_how_to_move_arms_dialog(self):
         dlg = HowToMoveArmsDialog(self)
@@ -1512,8 +1690,8 @@ class CalibrationWizardWidget(QWidget):
             self.parent_app.chk_auto_exposure.blockSignals(False)
         if checked:
             self.parent_app.set_camera_auto_mode()
-            self.set_status(self.lbl_wiz_exp_status, "wizard.st.exp_auto_switched",
-                            "color: #00e5ff; font-size: 13px; font-weight: bold;")
+            self.lbl_wiz_exp_status.setStyleSheet("font-size: 13px; font-weight: bold;")
+            self.set_status(self.lbl_wiz_exp_status, "wizard.st.exp_auto_switched", "value")
 
     def exposure_ms(self, value):
         helper = getattr(self.parent_app, 'exposure_ms', None)
@@ -1552,7 +1730,8 @@ class CalibrationWizardWidget(QWidget):
         else:
             self.set_status(self.lbl_wiz_exp_status, "wizard.st.exp_manual_applied", value=exp_val,
                             ms=f"{self.exposure_ms(exp_val):.1f}")
-        self.lbl_wiz_exp_status.setStyleSheet("color: #4caf50; font-size: 13px; font-weight: bold;")
+        self.lbl_wiz_exp_status.setStyleSheet("font-size: 13px; font-weight: bold;")
+        set_role(self.lbl_wiz_exp_status, status="success")
         self.parent_app.log_msg(f"[Camera] Wizard applied exposure (auto={auto_mode}, exposure={exp_val} = {self.exposure_ms(exp_val):.1f} ms)")
 
     def on_wiz_cancel_exp_clicked(self):
@@ -1576,23 +1755,25 @@ class CalibrationWizardWidget(QWidget):
 
         self.lbl_wiz_exp_ms.setText(f"{self.exposure_ms(val):.1f} ms")
         self.set_status(self.lbl_wiz_exp_status, "wizard.st.exp_cancelled")
-        self.lbl_wiz_exp_status.setStyleSheet("color: #ff9800; font-size: 13px; font-weight: bold;")
+        self.lbl_wiz_exp_status.setStyleSheet("font-size: 13px; font-weight: bold;")
+        set_role(self.lbl_wiz_exp_status, status="warning")
 
     def on_wiz_exp_confirmed_toggled(self, checked):
         self.refresh_exposure_done()
         if checked:
             self.parent_app.apply_camera_exposure()
-            self.set_status(self.lbl_wiz_exp_status, "wizard.slides.slide_exposure.status_confirmed",
-                            "color: #00e676; font-size: 14px; font-weight: bold;")
+            self.lbl_wiz_exp_status.setStyleSheet("font-size: 14px; font-weight: bold;")
+            self.set_status(self.lbl_wiz_exp_status, "wizard.slides.slide_exposure.status_confirmed", "success")
         else:
             self.status_texts.pop(self.lbl_wiz_exp_status, None)
             self.lbl_wiz_exp_status.setText("")
-            self.lbl_wiz_exp_status.setStyleSheet("color: #ff9800; font-size: 13px; font-weight: bold;")
+            self.lbl_wiz_exp_status.setStyleSheet("font-size: 13px; font-weight: bold;")
+            set_role(self.lbl_wiz_exp_status, status="warning")
 
     # -----------------------------------------
     # Exposure slide: robot poses that show a marker to the camera
     # -----------------------------------------
-    EXPOSURE_MOTION_STYLES = {"idle": "#9e9e9e", "moving": "#2196f3", "done": "#4caf50", "failed": "#f44336"}
+    EXPOSURE_MOTION_STATUS = {"idle": "idle", "moving": "running", "done": "success", "failed": "error"}
 
     def set_exposure_motion_status(self, state, target="", detail=""):
         """state: idle / moving / done / failed; target: ready_right / ready_left / zero."""
@@ -1600,16 +1781,21 @@ class CalibrationWizardWidget(QWidget):
         name = tr(f"wizard.slides.slide_exposure.target_{target}") if target else ""
         text = tr(f"wizard.slides.slide_exposure.motion_status_{state}", target=name)
         self.lbl_exp_motion_status.setText(f"{text} ({detail})" if detail else text)
-        self.lbl_exp_motion_status.setStyleSheet(
-            f"color: {self.EXPOSURE_MOTION_STYLES[state]}; font-size: 13px; font-weight: bold;")
+        self.lbl_exp_motion_status.setStyleSheet("font-size: 13px; font-weight: bold;")
+        set_role(self.lbl_exp_motion_status, status=self.EXPOSURE_MOTION_STATUS[state])
 
     def set_exposure_motion_buttons(self, enabled):
         for btn in (self.btn_exp_auto, self.btn_exp_zero):
             btn.setEnabled(enabled)
 
-    def set_exposure_choice(self, key, style="color: #dddddd; font-size: 14px; font-weight: bold;", can_accept=False, **kwargs):
-        """Box 2 question after 1); Yes is offered only when 1) left a value to keep."""
-        self.set_status(self.lbl_exp_choice, f"wizard.slides.slide_exposure.{key}", style, **kwargs)
+    def set_exposure_choice(self, key, status=None, can_accept=False, **kwargs):
+        """Box 2 question after 1); Yes is offered only when 1) left a value to keep. No status = plain question text."""
+        size = "font-size: 14px; font-weight: bold;"
+        # An inline colour would beat the role selector, so it is set only when there is no role.
+        self.lbl_exp_choice.setStyleSheet(size if status else f"color: {color('text.emphasis')}; {size}")
+        if not status:
+            set_role(self.lbl_exp_choice, status="", tone="")
+        self.set_status(self.lbl_exp_choice, f"wizard.slides.slide_exposure.{key}", status, **kwargs)
         self.btn_exp_accept.setEnabled(can_accept)
 
     def show_manual_exposure(self, checked):
@@ -1641,15 +1827,15 @@ class CalibrationWizardWidget(QWidget):
             if hasattr(self.parent_app, "chk_auto_exposure"):
                 self.parent_app.chk_auto_exposure.setChecked(False)
             self.parent_app.reset_marker_monitor_confirmation()
-            self.set_exposure_choice("auto_applied", "color: #00e676; font-size: 14px; font-weight: bold;", True,
+            self.set_exposure_choice("auto_applied", "success", True,
                                      value=value, ms=f"{self.exposure_ms(value):.1f}")
         elif result.get("applied") == "auto":
             self.chk_wiz_auto_exp.setChecked(True)
-            self.set_exposure_choice("auto_camera_auto", "color: #00e5ff; font-size: 14px; font-weight: bold;", True,
+            self.set_exposure_choice("auto_camera_auto", "value", True,
                                      model=result.get("camera_model") or "?")
         else:
             self.chk_wiz_auto_exp.setChecked(True)
-            self.set_exposure_choice("auto_none", "color: #ff9800; font-size: 14px; font-weight: bold;")
+            self.set_exposure_choice("auto_none", "warning")
             self.chk_exp_manual.setChecked(True)
 
     def exposure_move_zero(self):
@@ -1683,7 +1869,8 @@ class CalibrationWizardWidget(QWidget):
     def exposure_stop_motion(self):
         self.parent_app.stop_motion()
 
-    GRIPPER_POSE_STYLES = {"idle": "#9e9e9e", "moving": "#2196f3", "done": "#4caf50", "failed": "#f44336"}
+    GRIPPER_POSE_STATUS = {"idle": "idle", "moving": "running", "done": "success", "failed": "error",
+                           "stopped": "warning"}
 
     def gripper_power_kept(self):
         """A v1.3 marker bracket goes on the gripper, so the core leaves the tool flange power on."""
@@ -1699,25 +1886,41 @@ class CalibrationWizardWidget(QWidget):
         suffix = "_v13" if state == "done" and self.gripper_power_kept() else ""
         text = tr(f"wizard.slides.slide_gripper_pose.status_{state}{suffix}")
         self.lbl_gripper_pose_status.setText(f"{text} ({detail})" if detail else text)
-        self.lbl_gripper_pose_status.setStyleSheet(
-            f"color: {self.GRIPPER_POSE_STYLES[state]}; font-size: 15px; font-weight: bold;")
+        self.lbl_gripper_pose_status.setStyleSheet("font-size: 15px; font-weight: bold;")
+        set_role(self.lbl_gripper_pose_status, status=self.GRIPPER_POSE_STATUS[state])
 
     def move_to_gripper_pose(self):
         def on_finished(success, error="", voltages=None):
+            self.gripper_pose_moving = False
             self.set_wizard_busy(False)
             self.btn_gripper_pose.setEnabled(True)
             if success:
                 self.set_gripper_pose_status("done", ", ".join(f"{side} {value:.0f} V" for side, value in (voltages or {}).items()))
+            elif self.gripper_pose_stopped:
+                self.set_gripper_pose_status("stopped")
             else:
                 self.set_gripper_pose_status("failed", error)
             self.mark_step_completed(self.SLIDE_GRIPPER_POSE, success)
 
+        self.gripper_pose_stopped = False
         if self.parent_app.move_to_gripper_pose(on_finished):
+            self.gripper_pose_moving = True
             self.set_gripper_pose_status("moving")
             self.btn_gripper_pose.setEnabled(False)
             self.set_wizard_busy(True)
         elif not self.parent_app.robot:
             self.set_gripper_pose_status("failed", tr("wizard.st.robot_not_connected"))
+
+    def stop_gripper_pose(self):
+        if getattr(self, "gripper_pose_moving", False):
+            self.gripper_pose_stopped = True
+        self.exposure_stop_motion()
+
+    def release_run_led(self, _index=None):
+        """Leaving a slide ends the end-of-run LED colour instead of letting it hold its 60 s (user, 2026-11-26)."""
+        core = getattr(self.parent_app, "core", None)
+        if core is not None:
+            core.release_run_led()
 
     def sync_marker_monitor(self):
         """The app runs the core marker monitor while this slide or Camera > Brightness is shown."""
@@ -1741,9 +1944,10 @@ class CalibrationWizardWidget(QWidget):
         lbl_name = {
             self.SLIDE_EXPOSURE: "lbl_wiz_exp_status",
             self.SLIDE_INTRINSICS_CALIB: "lbl_step1_status",
-            self.SLIDE_ROBOT_CONNECT: "lbl_step2_status",
+            self.SLIDE_ROBOT_CONNECT: "lbl_step3_status",
             self.SLIDE_HOME_OFFSET: "lbl_step7_status",
             self.SLIDE_CALIBRATION: "lbl_step4_status",
+            self.SLIDE_CHECK_POSE: "lbl_check_status",
             self.SLIDE_APPLY: "lbl_step6_status",
         }.get(step_idx)
 
@@ -1753,10 +1957,9 @@ class CalibrationWizardWidget(QWidget):
                 # msg: plain text (e.g. an error from the robot) or a (i18n key, kwargs) pair.
                 if success:
                     self.set_status(lbl, "wizard.st.success_msg" if msg else "wizard.st.success",
-                                    "color: #4caf50; font-weight: bold; font-size: 16px;", msg=msg)
+                                    "success", msg=msg)
                 else:
-                    self.set_status(lbl, "wizard.st.error_msg", "color: #f44336; font-weight: bold; font-size: 16px;",
-                                    msg=msg)
+                    self.set_status(lbl, "wizard.st.error_msg", "error", msg=msg)
 
     def ask_external_robot_ip(self):
         dlg = RobotIpDialog(self.wizard_ip_input.text(), self)
@@ -1766,11 +1969,15 @@ class CalibrationWizardWidget(QWidget):
     def intrinsics_prep_steps(self):
         return tr("wizard.slides.slide_intrinsics_prep.steps", file=self.CHARUCO_BOARD_PDF)
 
+    def gripper_removal_text(self):
+        url = QUrl.fromLocalFile(get_asset_path(self.GRIPPER_MANUAL_PDF)).toString(QUrl.FullyEncoded)
+        return tr("wizard.slides.slide_1.inst1", url=url)
+
     def open_charuco_board(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(get_asset_path(self.CHARUCO_BOARD_PDF)))
 
     def intrinsics_registered(self):
-        """The connected camera has intrinsics of its own (by serial number), so slides 0 and 0-1 are passed over."""
+        """The connected camera has intrinsics of its own (by serial number), so slides 0-1 and 0-2 are passed over."""
         info = self.camera_info()
         return bool(info and info.get("intrinsics_serial_matched"))
 
@@ -1804,14 +2011,70 @@ class CalibrationWizardWidget(QWidget):
                 name = tr("wizard.progress.run_collect_n", n=self.run_detail[0], total=self.run_detail[1])
             if state == "skipped":
                 name = tr("wizard.progress.skipped", name=name)
+            if state == "done" and self.run_warnings.get(i):
+                state = "warning"
             states.append(state)
             names.append(name)
         self.run_progress.update_steps(names, states)
+        lines = [f"{tr(f'wizard.progress.{self.RUN_KEYS[i]}')}: {self.run_warning_text(item)}"
+                 for i in sorted(self.run_warnings) for item in self.run_warnings[i]]
+        if lines:
+            lines.append(tr("wizard.run_warn.click_for_log"))
+        self.lbl_run_warnings.setText("\n".join(lines))
+        self.lbl_run_warnings.setVisible(bool(lines))
+
+    def run_warning_log_text(self):
+        blocks = []
+        for i in sorted(self.run_warnings):
+            stage = tr(f"wizard.progress.{self.RUN_KEYS[i]}")
+            body = [f"- {self.run_warning_text(item)}" for item in self.run_warnings[i]]
+            body += ["", tr("wizard.run_warn.log_header")] + (self.run_warning_logs.get(i) or [tr("wizard.run_warn.log_none")])
+            blocks.append(f"[{stage}]\n" + "\n".join(body))
+        return "\n\n".join(blocks)
+
+    def show_run_warning_log(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(tr("wizard.run_warn.log_title"))
+        dialog.resize(900, 480)
+        layout = QVBoxLayout(dialog)
+        text = QPlainTextEdit(self.run_warning_log_text())
+        text.setReadOnly(True)
+        layout.addWidget(text)
+        close = QPushButton(tr("wizard.run_warn.log_close"))
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close, alignment=Qt.AlignRight)
+        dialog.exec()
+
+    @staticmethod
+    def run_warning_text(item):
+        params = dict(item.get("params", {}))
+        if "arm" in params:
+            params["arm"] = tr(f"wizard.run_warn.arm_{params['arm']}")
+        if "sides" in params:
+            params["sides"] = ", ".join(tr(f"wizard.run_warn.arm_{s.strip()}") for s in str(params["sides"]).split(","))
+        return tr(f"wizard.run_warn.{item['key']}", **params)
+
+    def collect_run_warnings(self, value):
+        """Problems the core attached to a finished stage (completed["warnings"]), by run-line index."""
+        results = [value]
+        if getattr(value, "name", None) == "full":
+            results += [child for child in value.completed.values() if hasattr(child, "completed")]
+        for result in results:
+            index = self.STAGE_RUN_INDEX.get(getattr(result, "name", None))
+            warnings = result.completed.get("warnings") if index is not None else None
+            if warnings:
+                self.run_warnings[index] = list(warnings)
+                self.run_warning_logs[index] = list(result.completed.get("warning_log") or [])
+            elif index is not None and result is not value:
+                # A Full Auto stage whose cautions were settled later (Step 1 J6 after Step 3) turns green.
+                self.run_warnings.pop(index, None)
+                self.run_warning_logs.pop(index, None)
 
     def on_core_progress(self, value):
         """Move the calibration slide's line along with the Full Auto run (Qt-queued, GUI thread)."""
         if not self.unified_timer.isActive():
             return
+        self.collect_run_warnings(value)
         phase = self.run_phase
         if isinstance(value, dict) and value.get("stage") == "collect":
             phase = max(phase, 2)
@@ -1820,13 +2083,13 @@ class CalibrationWizardWidget(QWidget):
             name = getattr(value, "name", None)
             if name == "step1":
                 phase = max(phase, 0)
-            elif name == "step1_5":
-                phase = max(phase, 1)
             elif name == "step2":
+                phase = max(phase, 1)
+            elif name == "step3":
                 solving = "dataset_path" in value.partial or "optimization" in value.partial
                 phase = max(phase, 3 if solving else 2)
             elif name == "full":
-                head = getattr(value.completed.get("step1_5"), "completed", {}).get("head_camera", {})
+                head = getattr(value.completed.get("step2"), "completed", {}).get("head_camera", {})
                 if isinstance(head, dict) and head.get("skipped"):
                     self.run_skipped.add(1)
         self.run_phase = phase
@@ -1915,14 +2178,16 @@ class CalibrationWizardWidget(QWidget):
             self.stacked_widget.setCurrentIndex(0)
 
     def update_navigation(self, idx):
-        if idx != self.SLIDE_APPLY:
+        if idx != self.SLIDE_CHECK_POSE:
             self.check_pose_init_done = False
+            self.check_pose_state = None
 
         if hasattr(self, "parent_app") and hasattr(self.parent_app, "on_left_tab_changed"):
             self.parent_app.on_left_tab_changed(self.parent_app.left_tabs.currentIndex())
         self.sync_marker_monitor()
-        if idx == self.SLIDE_APPLY and hasattr(self, "btn_apply_new_offset"):
+        if idx in (self.SLIDE_CHECK_POSE, self.SLIDE_APPLY) and hasattr(self, "btn_apply_new_offset"):
             self.refresh_apply_gate()
+            self.refresh_check_gap_buttons()
         if idx == self.SLIDE_MARKER_BRACKET:
             self.sync_bracket_version_from_robot()
         if idx == self.SLIDE_GRIPPER_POSE:
@@ -1930,6 +2195,8 @@ class CalibrationWizardWidget(QWidget):
         self.refresh_stage_progress(idx)
         if idx == self.SLIDE_INTRINSICS_CALIB:
             self.refresh_intrinsics_serial_status()
+        if idx == self.SLIDE_CAMERA_CONNECT:
+            self.refresh_camera_connect()
 
         # Update shared top title dynamically to prevent title layout shifts
         if hasattr(self, 'lbl_wizard_title') and idx in self.TITLE_KEYS:
@@ -1949,14 +2216,17 @@ class CalibrationWizardWidget(QWidget):
         self.btn_next.setEnabled(enabled)
 
         if enabled:
-            self.btn_next.setStyleSheet("background-color: #1e88e5; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
+            self.btn_next.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
+            set_role(self.btn_next, variant="primary")
         else:
-            self.btn_next.setStyleSheet("background-color: #222222; color: #616161; font-weight: bold; font-size: 15px; border-radius: 6px; border: 1px solid #333333;")
+            # Disabled: the theme's disabled colours win over the variant.
+            self.btn_next.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
 
         if idx == self.stacked_widget.count() - 1:
             self.btn_next.setText(tr("wizard.btn_finish"))
             self.btn_next.setEnabled(True)
-            self.btn_next.setStyleSheet("background-color: #43a047; color: white; font-weight: bold; font-size: 15px; border-radius: 6px;")
+            self.btn_next.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
+            set_role(self.btn_next, variant="run")
         else:
             self.btn_next.setText(tr("wizard.btn_next"))
 
@@ -1971,18 +2241,15 @@ class CalibrationWizardWidget(QWidget):
         if frames >= 16:
             err = self.parent_app.intrinsics_calibrator.rms_error
             if err is not None and err > 0.0:
-                self.set_status(self.lbl_step1_status, "wizard.st.int_ok", "color: #d35400; font-weight: bold; font-size: 16px;",
-                                rms=f"{err:.4f}")
+                self.set_status(self.lbl_step1_status, "wizard.st.int_ok", "warning", rms=f"{err:.4f}")
             else:
-                self.set_status(self.lbl_step1_status, "wizard.st.int_ready", "color: #27ae60; font-weight: bold; font-size: 16px;",
-                                frames=frames)
+                self.set_status(self.lbl_step1_status, "wizard.st.int_ready", "success", frames=frames)
         else:
-            self.set_status(self.lbl_step1_status, "wizard.st.int_need", "color: #b0bec5; font-weight: bold; font-size: 16px;",
-                            frames=frames)
+            self.set_status(self.lbl_step1_status, "wizard.st.int_need", "idle", frames=frames)
 
     def step1_run(self):
         if len(self.parent_app.captured_images) < 16:
-            self.set_status(self.lbl_step1_status, "wizard.st.int_need_all", "color: #c0392b; font-weight: bold; font-size: 16px;")
+            self.set_status(self.lbl_step1_status, "wizard.st.int_need_all", "error")
             QMessageBox.warning(self, tr("wizard.st.int_insufficient_title"),
                                 tr("wizard.st.int_insufficient_run", frames=len(self.parent_app.captured_images)))
             return
@@ -2007,10 +2274,12 @@ class CalibrationWizardWidget(QWidget):
             self.mark_step_completed(self.SLIDE_INTRINSICS_CALIB, False, ("wizard.st.int_not_run", {}))
 
     # Step 2: Robot Connection
-    def step2_connect(self):
+    def step3_connect(self):
         self.btn_wizard_connect.setText("CONNECTING...")
-        self.btn_wizard_connect.setStyleSheet("background-color: #d35400; color: #ffffff; font-weight: bold; padding: 8px 16px; font-size: 15px; border-radius: 6px; border: 1px solid #111111;")
-        self.btn_wizard_connect.setEnabled(False)
+        # Connecting = running (C-2). The connect blocks the GUI thread, so the spinner shows one frame.
+        self.btn_wizard_connect.setStyleSheet("font-weight: bold; padding: 8px 16px; font-size: 15px; border-radius: 6px;")
+        set_role(self.btn_wizard_connect, variant="primary")
+        set_button_busy(self.btn_wizard_connect, True)
         from PySide6.QtWidgets import QApplication
         QApplication.processEvents()
 
@@ -2019,14 +2288,18 @@ class CalibrationWizardWidget(QWidget):
 
         self.parent_app.connect_robot()
 
+        # connect_robot can return early (a sequence is running) without updating the buttons.
+        set_button_busy(self.btn_wizard_connect, False)
         self.btn_wizard_connect.setEnabled(True)
         if self.parent_app.robot is not None:
             self.btn_wizard_connect.setText(tr("wizard.btn_connected"))
-            self.btn_wizard_connect.setStyleSheet("background-color: #34495e; color: #ffffff; font-weight: bold; padding: 8px 16px; font-size: 15px; border-radius: 6px; border: 1px solid #111111;")
+            self.btn_wizard_connect.setStyleSheet("font-weight: bold; padding: 8px 16px; font-size: 15px; border-radius: 6px;")
+            set_role(self.btn_wizard_connect, variant="neutral")
             self.mark_step_completed(self.SLIDE_ROBOT_CONNECT, True, ("wizard.st.connected", {}))
         else:
             self.btn_wizard_connect.setText(tr("wizard.btn_connect"))
-            self.btn_wizard_connect.setStyleSheet("background-color: #2b5278; color: #ffffff; font-weight: bold; padding: 8px 16px; font-size: 15px; border-radius: 6px; border: 1px solid #111111;")
+            self.btn_wizard_connect.setStyleSheet("font-weight: bold; padding: 8px 16px; font-size: 15px; border-radius: 6px;")
+            set_role(self.btn_wizard_connect, variant="move")
             self.mark_step_completed(self.SLIDE_ROBOT_CONNECT, False, ("wizard.st.connect_failed", {}))
 
     def sync_bracket_radio(self):
@@ -2048,8 +2321,8 @@ class CalibrationWizardWidget(QWidget):
         if hasattr(self.parent_app, 'on_head_checkbox_changed'):
             self.parent_app.on_head_checkbox_changed(not is_yes)
 
-    # Step 3: Home Offset Reset
-    def step3_reset(self):
+    # Wizard: Home Offset Reset
+    def wizard_home_reset(self):
         reply = QMessageBox.question(
             self,
             tr("wizard.st.reset_confirm_title"),
@@ -2057,43 +2330,43 @@ class CalibrationWizardWidget(QWidget):
             QMessageBox.Ok | QMessageBox.Cancel,
             QMessageBox.Cancel
         )
-        cancelled_style = "color: #aaaaaa; font-weight: bold; font-size: 16px;"
         if reply != QMessageBox.Ok:
-            self.set_status(self.lbl_step7_status, "wizard.st.reset_cancelled", cancelled_style)
+            self.set_status(self.lbl_step7_status, "wizard.st.reset_cancelled", "idle")
             return
 
         if self.parent_app.home_offset_reset(confirm_dialog=False):
-            self.set_status(self.lbl_step7_status, "wizard.st.reset_progress", "color: #1e88e5; font-weight: bold; font-size: 16px;")
+            self.set_status(self.lbl_step7_status, "wizard.st.reset_progress", "running")
             self.set_wizard_busy(True)
         else:
             if not self.parent_app.robot:
                 self.mark_step_completed(self.SLIDE_HOME_OFFSET, False, ("wizard.st.robot_not_connected", {}))
             else:
-                self.set_status(self.lbl_step7_status, "wizard.st.reset_cancelled", cancelled_style)
+                self.set_status(self.lbl_step7_status, "wizard.st.reset_cancelled", "idle")
 
     def set_wizard_busy(self, busy):
         self.btn_prev.setEnabled(not busy)
         self.btn_skip.setEnabled(not busy)
         if busy:
             self.btn_next.setEnabled(False)
-            self.btn_next.setStyleSheet("background-color: #2a2a2a; color: #757575; font-weight: bold; font-size: 15px; border-radius: 6px; border: 1px solid #3d3d3d;")
+            self.btn_next.setStyleSheet("font-weight: bold; font-size: 15px; border-radius: 6px;")
         else:
             self.update_navigation(self.stacked_widget.currentIndex())
-        if hasattr(self, 'btn_step3_reset'):
-            self.btn_step3_reset.setEnabled(not busy)
+        if hasattr(self, 'btn_wizard_home_reset'):
+            self.btn_wizard_home_reset.setEnabled(not busy)
 
     # -----------------------------------------
-    # Unified Step 1, Step 1.5 & Step 2 Calibration Execution
+    # Unified Step 1, Step 2 & Step 3 Calibration Execution
     # -----------------------------------------
     def start_unified_calibration(self):
         self.unified_elapsed = 0
         self.run_phase, self.run_detail, self.run_skipped, self.run_outcome = 0, None, set(), None
+        self.run_warnings = {}
+        self.run_warning_logs = {}
         self.refresh_run_progress()
-        self.set_status(self.lbl_step4_status, "wizard.st.calib_progress", "color: #1e88e5; font-weight: bold; font-size: 16px;",
-                        time="00:00")
+        self.set_status(self.lbl_step4_status, "wizard.st.calib_progress", "running", time="00:00")
         if hasattr(self, 'btn_start_unified'):
             self.btn_start_unified.setEnabled(False)
-            self.btn_start_unified.setStyleSheet("background-color: #2a2a2a; color: #757575; font-weight: bold; font-size: 18px; border-radius: 6px; border: 1px solid #3d3d3d;")
+            self.btn_start_unified.setStyleSheet("font-weight: bold; font-size: 18px; border-radius: 6px; padding: 0 15px;")
 
         self.unified_timer.start(1000)
         self.parent_app.start_full_auto()
@@ -2103,6 +2376,7 @@ class CalibrationWizardWidget(QWidget):
             self.stop_unified_calibration_error(("wizard.st.calib_not_started", {}))
 
     def on_unified_finished(self, result):
+        self.collect_run_warnings(result)
         self.stop_step5(result.success, result.error)
 
     def update_unified_time(self):
@@ -2118,7 +2392,8 @@ class CalibrationWizardWidget(QWidget):
         self.refresh_run_progress()
         if hasattr(self, 'btn_start_unified'):
             self.btn_start_unified.setEnabled(True)
-            self.btn_start_unified.setStyleSheet("background-color: #43a047; color: white; font-weight: bold; font-size: 18px; border-radius: 6px; padding: 0 15px;")
+            self.btn_start_unified.setStyleSheet("font-weight: bold; font-size: 18px; border-radius: 6px; padding: 0 15px;")
+            set_role(self.btn_start_unified, variant="run")
 
         m = self.unified_elapsed // 60
         s = self.unified_elapsed % 60
@@ -2141,7 +2416,8 @@ class CalibrationWizardWidget(QWidget):
         self.refresh_run_progress()
         if hasattr(self, 'btn_start_unified'):
             self.btn_start_unified.setEnabled(True)
-            self.btn_start_unified.setStyleSheet("background-color: #43a047; color: white; font-weight: bold; font-size: 18px; border-radius: 6px; padding: 0 15px;")
+            self.btn_start_unified.setStyleSheet("font-weight: bold; font-size: 18px; border-radius: 6px; padding: 0 15px;")
+            set_role(self.btn_start_unified, variant="run")
         self.mark_step_completed(self.SLIDE_CALIBRATION,False, err_msg)
 
     def get_apply_paths(self):
@@ -2168,48 +2444,50 @@ class CalibrationWizardWidget(QWidget):
             return
 
         self.set_wizard_buttons_enabled(False)
-        self.lbl_step6_status.setText(tr("wizard.step6.moving_check" if target == "check" else "wizard.step6.moving_zero",
-                                         state=state))
-        self.lbl_step6_status.setStyleSheet("color: #2196f3; font-weight: bold; font-size: 16px;")
+        status = self.lbl_check_status if target == "check" else self.lbl_step6_status
+        status.setText(tr("wizard.step6.moving_check" if target == "check" else "wizard.step6.moving_zero", state=state))
+        status.setStyleSheet("font-weight: bold; font-size: 16px;")
+        set_role(status, status="running")
 
-        from ui.core_bridge import Step2ApplyHomeOffsetWorker
+        from ui.core_bridge import Step3ApplyHomeOffsetWorker
         if target == "check":
-            self.wizard_worker = Step2ApplyHomeOffsetWorker(
+            self.wizard_worker = Step3ApplyHomeOffsetWorker(
                 self.parent_app,
                 "move_check",
                 json_path=path,
                 label=f"{state.capitalize()} Check Position",
-                arm="both",
                 include_head=self.parent_app.include_head_motion,
                 skip_init_pose=self.check_pose_init_done
             )
         else:
-            self.wizard_worker = Step2ApplyHomeOffsetWorker(
+            self.wizard_worker = Step3ApplyHomeOffsetWorker(
                 self.parent_app,
                 "move_zero",
                 json_path=path,
                 label=f"{state.capitalize()} Zero",
-                arm="both",
                 include_head=self.parent_app.include_head_motion
             )
         self.wizard_worker.log_signal.connect(self.parent_app.log_msg)
 
         def on_finished(success, error_msg, res):
+            self.check_pose_state = state if success and target == "check" else None
             self.set_wizard_buttons_enabled(True)
             if success:
                 # From the zero pose the next check move must pass the joint ready pose again, as the
                 # first one did; only check -> check may skip it.
                 self.check_pose_init_done = target == "check"
-                self.lbl_step6_status.setText(tr("wizard.step6.arrived_check" if target == "check" else "wizard.step6.arrived_zero",
-                                                 state=state))
-                self.lbl_step6_status.setStyleSheet("color: #4caf50; font-weight: bold; font-size: 16px;")
+                status.setText(tr("wizard.step6.arrived_check" if target == "check" else "wizard.step6.arrived_zero",
+                                  state=state))
+                status.setStyleSheet("font-weight: bold; font-size: 16px;")
+                set_role(status, status="success")
                 QMessageBox.information(self, tr("wizard.step6.preview_complete_title"),
                                         tr("wizard.step6.preview_complete_msg" if target == "check" else "wizard.step6.preview_zero_msg",
                                            state=state))
             else:
                 self.check_pose_init_done = False   # stopped somewhere on the way
-                self.lbl_step6_status.setText(tr("wizard.step6.preview_error_status"))
-                self.lbl_step6_status.setStyleSheet("color: #f44336; font-weight: bold; font-size: 16px;")
+                status.setText(tr("wizard.step6.preview_error_status"))
+                status.setStyleSheet("font-weight: bold; font-size: 16px;")
+                set_role(status, status="error")
                 QMessageBox.critical(self, tr("wizard.step6.preview_error_title"), error_msg)
 
         self.wizard_worker.finished_signal.connect(on_finished)
@@ -2239,21 +2517,19 @@ class CalibrationWizardWidget(QWidget):
         if confirm != QMessageBox.Yes:
             return
 
+        self.check_pose_state = None     # the arms leave the check pose
         self.set_wizard_buttons_enabled(False)
         self.parent_app.log_msg(f"[INFO] Moving robot to '{state.upper()}' Zero Pose before applying home offset...")
         self.lbl_step6_status.setText(tr("wizard.step6.moving_zero", state=state))
-        self.lbl_step6_status.setStyleSheet("color: #2196f3; font-weight: bold; font-size: 16px;")
+        self.lbl_step6_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+        set_role(self.lbl_step6_status, status="running")
 
-        from ui.core_bridge import Step2ApplyHomeOffsetWorker
-        # Inferred arm
-        current_apply_arm = self.parent_app.infer_home_offset_apply_arm("both", result_path)
-
-        self.wizard_worker_move = Step2ApplyHomeOffsetWorker(
+        from ui.core_bridge import Step3ApplyHomeOffsetWorker
+        self.wizard_worker_move = Step3ApplyHomeOffsetWorker(
             self.parent_app,
             "move_zero",
             json_path=path,
             label=f"{state.capitalize()} Zero",
-            arm="both",
             include_head=self.parent_app.include_head_motion
         )
         self.wizard_worker_move.log_signal.connect(self.parent_app.log_msg)
@@ -2264,19 +2540,18 @@ class CalibrationWizardWidget(QWidget):
             if not success:
                 self.set_wizard_buttons_enabled(True)
                 self.lbl_step6_status.setText(tr("wizard.step6.move_zero_error_status"))
-                self.lbl_step6_status.setStyleSheet("color: #f44336; font-weight: bold; font-size: 16px;")
+                self.lbl_step6_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+                set_role(self.lbl_step6_status, status="error")
                 QMessageBox.critical(self, tr("wizard.step6.move_zero_error_title"),
                                      tr("wizard.step6.move_zero_error_msg", error_msg=error_msg))
                 return
 
-            arm_to_apply = res.get("arm", current_apply_arm)
             self.parent_app.log_msg(f"[INFO] Arrived at '{state.upper()}' Zero Pose. Now resetting and applying home offset...")
             self.lbl_step6_status.setText(tr("wizard.step6.applying_offset", state=state))
 
-            self.wizard_worker_apply = Step2ApplyHomeOffsetWorker(
+            self.wizard_worker_apply = Step3ApplyHomeOffsetWorker(
                 self.parent_app,
                 "apply",
-                arm=arm_to_apply,
                 include_head=self.parent_app.include_head_motion,
                 json_path=result_path if state == "optimized" else None
             )
@@ -2295,17 +2570,16 @@ class CalibrationWizardWidget(QWidget):
                         self.parent_app.log_msg("Current pose home offset apply complete.")
 
                     if app_res.get("success", False) or app_res.get("needs_reconnect", False):
-                        # Reset software joint offsets to 0.0 for the applied arm(s) since they are now physically absorbed
+                        # Reset software joint offsets to 0.0 since they are now physically absorbed
                         for arm in ["left", "right"]:
-                            if arm_to_apply == "both" or arm_to_apply == arm:
-                                self.parent_app.joint_offsets_store[arm]["joint3"] = 0.0
-                                self.parent_app.joint_offsets_store[arm]["joint5"] = 0.0
-                                self.parent_app.joint_offsets_store[arm]["joint6"] = 0.0
+                            self.parent_app.joint_offsets_store[arm]["joint3"] = 0.0
+                            self.parent_app.joint_offsets_store[arm]["joint5"] = 0.0
+                            self.parent_app.joint_offsets_store[arm]["joint6"] = 0.0
 
-                                self.parent_app.joint_offsets[arm]["wrist_pitch"] = 0.0
-                                self.parent_app.joint_offsets[arm]["wrist_roll"] = 0.0
-                                self.parent_app.joint_offsets[arm]["wrist_yaw2"] = 0.0
-                                self.parent_app.joint_offsets[arm]["elbow"] = 0.0
+                            self.parent_app.joint_offsets[arm]["wrist_pitch"] = 0.0
+                            self.parent_app.joint_offsets[arm]["wrist_roll"] = 0.0
+                            self.parent_app.joint_offsets[arm]["wrist_yaw2"] = 0.0
+                            self.parent_app.joint_offsets[arm]["elbow"] = 0.0
 
                         # Save zeroed offsets to setting.yaml and update GUI
                         self.parent_app.save_offsets_to_yaml()
@@ -2317,9 +2591,9 @@ class CalibrationWizardWidget(QWidget):
                                 import json
                                 data = ResultStorage.load(baseline_path)
 
-                                if "right_arm_joint_offset_deg" in data and (arm_to_apply == "both" or arm_to_apply == "right"):
+                                if "right_arm_joint_offset_deg" in data:
                                     data["right_arm_joint_offset_deg"] = [0.0] * len(data["right_arm_joint_offset_deg"])
-                                if "left_arm_joint_offset_deg" in data and (arm_to_apply == "both" or arm_to_apply == "left"):
+                                if "left_arm_joint_offset_deg" in data:
                                     data["left_arm_joint_offset_deg"] = [0.0] * len(data["left_arm_joint_offset_deg"])
                                 if "head_joint_offset_deg" in data and data["head_joint_offset_deg"] is not None and self.parent_app.include_head_motion:
                                     data["head_joint_offset_deg"] = [0.0] * len(data["head_joint_offset_deg"])
@@ -2335,19 +2609,22 @@ class CalibrationWizardWidget(QWidget):
                                 self.parent_app.log_msg(f"[WARN] Failed to zero out baseline json: {e}")
 
                         self.lbl_step6_status.setText(tr("wizard.step6.success_status", state=state.upper()))
-                        self.lbl_step6_status.setStyleSheet("color: #4caf50; font-weight: bold; font-size: 16px;")
+                        self.lbl_step6_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+                        set_role(self.lbl_step6_status, status="success")
                         self.mark_step_completed(self.SLIDE_APPLY,True, f"'{state.upper()}' home offset applied.")
 
                         QMessageBox.information(self, tr("wizard.step6.success_title"),
                                                 tr("wizard.step6.success_msg", state=state.upper()))
                     else:
                         self.lbl_step6_status.setText(tr("wizard.step6.partial_fail_status"))
-                        self.lbl_step6_status.setStyleSheet("color: #ff9800; font-weight: bold; font-size: 16px;")
+                        self.lbl_step6_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+                        set_role(self.lbl_step6_status, status="warning")
                         QMessageBox.warning(self, tr("wizard.step6.partial_fail_title"),
                                             tr("wizard.step6.partial_fail_msg"))
                 else:
                     self.lbl_step6_status.setText(tr("wizard.step6.apply_error_status"))
-                    self.lbl_step6_status.setStyleSheet("color: #f44336; font-weight: bold; font-size: 16px;")
+                    self.lbl_step6_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+                    set_role(self.lbl_step6_status, status="error")
                     QMessageBox.critical(self, tr("wizard.step6.apply_error_title"), app_error_msg)
 
             self.wizard_worker_apply.finished_signal.connect(on_apply_finished)
@@ -2390,3 +2667,66 @@ class CalibrationWizardWidget(QWidget):
         self.refresh_apply_gate(enabled)
         self.btn_prev.setEnabled(enabled)
         self.btn_next.setEnabled(enabled)
+        self.refresh_check_gap_buttons(enabled)
+
+    def refresh_check_gap_buttons(self, enabled=True):
+        """Gather / spread only at a check pose reached in this session, and only where the pose exists."""
+        unavailable = self.refresh_check_gap_hint()
+        ready = enabled and not unavailable and getattr(self, "check_pose_state", None) is not None
+        for btn in (self.btn_check_gather, self.btn_check_spread):
+            if getattr(self, "check_gap_moving", False) and btn is getattr(self, "check_gap_held", None):
+                continue
+            btn.setEnabled(ready)
+            btn.setToolTip(unavailable)
+
+    def refresh_check_gap_hint(self):
+        """Hint under the gather / spread buttons; for a version without the pose it says so, since a tooltip on
+        a greyed button was easy to miss (2026-12-11). Returns that reason, or "" when the pose exists."""
+        from core.robot.home_offset import has_check_gather_pose
+        unavailable = ("" if has_check_gather_pose(self.robot_version())
+                       else tr("wizard.step6.gap_unavailable", version=self.robot_version()))
+        self.lbl_check_gap_hint.setText(unavailable or tr("wizard.slides.slide_check_pose.gap_hint"))
+        return unavailable
+
+    def start_check_gap(self, direction):
+        """Button pressed: move toward the hands-together pose (gather) or back to the check pose (spread)."""
+        state = getattr(self, "check_pose_state", None)
+        if state is None or getattr(self, "check_gap_moving", False):
+            return
+        result_path, baseline_path = self.get_apply_paths()
+        path = baseline_path if state == "baseline" else result_path
+        from ui.core_bridge import Step3ApplyHomeOffsetWorker
+        self.check_gap_released = False
+        self.check_gap_moving = True
+        # The held button is never disabled: Qt releases a button the moment it is disabled, so the old
+        # disable-then-enable sent 'released' at once and the real let-go sent nothing (2026-11-26).
+        self.check_gap_held = self.btn_check_gather if direction == "gather" else self.btn_check_spread
+        self.set_wizard_buttons_enabled(False)
+        self.lbl_check_status.setText(tr(f"wizard.step6.gap_moving_{direction}"))
+        self.lbl_check_status.setStyleSheet("font-weight: bold; font-size: 16px;")
+        set_role(self.lbl_check_status, status="running")
+        self.gap_worker = Step3ApplyHomeOffsetWorker(
+            self.parent_app, "check_gap", json_path=path,
+            label="Bring Together" if direction == "gather" else "Spread Apart", direction=direction)
+        self.gap_worker.log_signal.connect(self.parent_app.log_msg)
+
+        def on_finished(success, error_msg, res):
+            self.check_gap_moving = False
+            self.set_wizard_buttons_enabled(True)
+            if success:
+                key, status = f"wizard.step6.gap_done_{direction}", "success"
+            elif self.check_gap_released:
+                key, status = "wizard.step6.gap_stopped", "warning"
+            else:
+                key, status = "wizard.step6.gap_error", "error"
+                self.parent_app.log_msg(f"[Check Pose] {direction} failed: {error_msg}")
+            self.lbl_check_status.setText(tr(key, error=error_msg))
+            set_role(self.lbl_check_status, status=status)
+
+        self.gap_worker.finished_signal.connect(on_finished)
+        self.gap_worker.start()
+
+    def release_check_gap(self):
+        if getattr(self, "check_gap_moving", False):
+            self.check_gap_released = True
+            self.parent_app.safe_cancel_control()

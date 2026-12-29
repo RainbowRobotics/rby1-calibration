@@ -1,5 +1,5 @@
 """Qt boundary: core never imports a widget or reads UI fields."""
-from PySide6.QtCore import QObject, QThread, Signal, Slot, Qt
+from PySide6.QtCore import QEventLoop, QObject, QThread, Signal, Slot, Qt
 from functools import wraps
 
 
@@ -13,6 +13,34 @@ def idle_core_action(method):
             return False
         return method(self, *args, **kwargs)
     return guarded
+
+
+class _CallThread(QThread):
+    def __init__(self, function):
+        super().__init__()
+        self.function, self.value, self.error = function, None, None
+
+    def run(self):
+        try:
+            self.value = self.function()
+        except BaseException as error:
+            self.error = error
+
+
+def call_off_ui_thread(function):
+    """Run function in a QThread and return its value (or raise its error) once it ends. Meanwhile the window keeps
+    painting (spinners turn) and clicks and keys wait until it is done. A robot connect takes 15-40 s; run on the
+    UI thread it froze the window and Ubuntu offered to force-quit the app (user, 2026-12-11).
+    The function must not touch widgets or state the UI thread reads while it runs."""
+    thread = _CallThread(function)
+    loop = QEventLoop()
+    thread.finished.connect(loop.quit)
+    thread.start()
+    loop.exec(QEventLoop.ExcludeUserInputEvents)
+    thread.wait()
+    if thread.error is not None:
+        raise thread.error
+    return thread.value
 
 
 class CoreBridge(QObject):
@@ -76,32 +104,17 @@ class SequenceWorker(QThread):
         self.finished_result.emit(self.result)
 
 
-class MarkerCalibrationWorker(SequenceWorker):
-    log_signal = Signal(str)
-    status_signal = Signal(bool)
-    finished_signal = Signal(dict)
+class PerformanceCheckWorker(SequenceWorker):
+    finished_signal = Signal(bool, str, list)
 
-    def __init__(self, core, arm_side, use_head_tracking=False, tolerance=0.5, save_debug=False):
-        super().__init__(core, "marker", dict(arm_side=arm_side, use_head_tracking=use_head_tracking,
-                                            tolerance=tolerance, save_debug=save_debug))
+    def __init__(self, core, arms, cells, save_debug=False):
+        super().__init__(core, "step1_check", dict(arms=list(arms), cells=[tuple(c) for c in cells],
+                                                   save_debug=save_debug))
 
     def run(self):
         super().run()
-        self.finished_signal.emit(self.result.completed.get("marker") if self.result.success else None)
-
-
-class JointCalibrationWorker(SequenceWorker):
-    log_signal = Signal(str)
-    status_signal = Signal(bool)
-    finished_signal = Signal(dict)
-
-    def __init__(self, core, arm_side, mode, ui_only=False, current_offset_deg=0.0, sweep_duration=15.0, save_debug=False):
-        super().__init__(core, "joint", dict(arm_side=arm_side, mode=mode, current_offset_deg=current_offset_deg,
-                                           sweep_duration=sweep_duration, save_debug=save_debug))
-
-    def run(self):
-        super().run()
-        self.finished_signal.emit(self.result.completed.get("joint") if self.result.success else None)
+        self.finished_signal.emit(self.result.success, self.result.error or "",
+                                  list(self.result.completed.get("check") or []))
 
 
 class HeadCamSweepWorker(SequenceWorker):
@@ -109,7 +122,7 @@ class HeadCamSweepWorker(SequenceWorker):
     finished_signal = Signal(bool, dict)
 
     def __init__(self, core, pan_range=15.0, tilt_range=10.0, num_steps=11, stop_event=None, parent=None):
-        super().__init__(core, "step1_5", dict(prepare=False, arm_side="auto", pan_range_deg=pan_range,
+        super().__init__(core, "step2", dict(prepare=False, pan_range_deg=pan_range,
                                              tilt_range_deg=tilt_range, num_steps=num_steps, step_delay=0.6), parent)
 
     def run(self):
@@ -120,7 +133,7 @@ class HeadCamSweepWorker(SequenceWorker):
         self.finished_signal.emit(self.result.success, value)
 
 
-class Step2CalculateWorker(SequenceWorker):
+class Step3CalculateWorker(SequenceWorker):
     log_signal = Signal(str)
     finished_signal = Signal(bool, str)
 
@@ -139,7 +152,7 @@ class Step2CalculateWorker(SequenceWorker):
         self.finished_signal.emit(self.result.success, self.result.error)
 
 
-class Step2AutoMotionWorker(SequenceWorker):
+class Step3AutoMotionWorker(SequenceWorker):
     log_signal = Signal(str)
     sample_signal = Signal(int)
     finished_signal = Signal(bool, str)
@@ -186,7 +199,7 @@ class HomeOffsetActionWorker(SequenceWorker):
         self.finished_signal.emit(self.result.success, self.result.error, value)
 
 
-class Step2ApplyHomeOffsetWorker(HomeOffsetActionWorker):
+class Step3ApplyHomeOffsetWorker(HomeOffsetActionWorker):
     def __init__(self, app, task_type, **options):
         # Called on the GUI thread: read values now, never retain the QWidget.
         super().__init__(app._sync_core_state(), task_type, **options)
@@ -198,7 +211,7 @@ class HomeOffsetResetWorker(SequenceWorker):
 
     def __init__(self, core, model, model_name, include_head):
         super().__init__(core, "home", dict(task_type="reset", model_name=model_name,
-                                          include_head=include_head, arm="both"))
+                                          include_head=include_head))
 
     def run(self):
         super().run()
@@ -207,12 +220,12 @@ class HomeOffsetResetWorker(SequenceWorker):
         self.finished_signal.emit(value)
 
 
-class Step2InitPoseWorker(SequenceWorker):
+class Step3InitPoseWorker(SequenceWorker):
     log_signal = Signal(str)
     finished_signal = Signal(bool, str)
 
     def __init__(self, core, active_arms, priority, include_head_motion=True, parent=None):
-        super().__init__(core, "step2_ready", dict(active_arms=active_arms, priority=priority), parent)
+        super().__init__(core, "step3_ready", dict(active_arms=active_arms, priority=priority), parent)
 
     def run(self):
         super().run()
@@ -249,31 +262,6 @@ class AutoExposureWorker(SequenceWorker):
                                   dict(self.result.completed.get("auto_exposure") or {}))
 
 
-class MoveToReadyWorker(SequenceWorker):
-    log_signal = Signal(str)
-    finished_signal = Signal(bool, str)
-
-    def __init__(self, core, arm_side, mode="marker", head_zero=False):
-        kind = "marker" if mode == "marker" else "joint"
-        super().__init__(core, "ready", dict(kind=kind, arm_side=arm_side, mode=mode, head_zero=head_zero))
-
-    def run(self):
-        super().run()
-        self.finished_signal.emit(self.result.success, self.result.error)
-
-
-class ManualHeadWorker(SequenceWorker):
-    log_signal = Signal(str)
-    finished_signal = Signal()
-
-    def __init__(self, core, yaw_rad, pitch_rad):
-        super().__init__(core, "manual_head", dict(position=[yaw_rad, pitch_rad]))
-
-    def run(self):
-        super().run()
-        self.finished_signal.emit()
-
-
 class HeadCamReadyWorker(SequenceWorker):
     log_signal = Signal(str)
     finished_signal = Signal(bool, str)
@@ -300,12 +288,12 @@ class FullAutoReadyWorker(SequenceWorker):
         self.finished_signal.emit()
 
 
-class Step2ZeroPoseCheckWorker(SequenceWorker):
+class Step3ZeroPoseCheckWorker(SequenceWorker):
     log_signal = Signal(str)
     finished_signal = Signal(bool, str)
 
-    def __init__(self, core, arm, include_head):
-        super().__init__(core, "zero_pose", dict(arm=arm, include_head=include_head))
+    def __init__(self, core, include_head):
+        super().__init__(core, "zero_pose", dict(include_head=include_head))
 
     def run(self):
         super().run()

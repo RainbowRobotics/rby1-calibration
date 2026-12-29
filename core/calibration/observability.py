@@ -1,7 +1,7 @@
-"""Step 2 observability report: offset combinations the collected poses barely constrain, and how far
+"""Step 3 observability report: offset combinations the collected poses barely constrain, and how far
 each one moves the hands at a reference pose (the check pose).
 
-2026-09-29 (D405): the 64 Step 2 samples cover about 10 deg per joint around the auto ready pose.
+2026-09-29 (D405): the 64 Step 3 samples cover about 10 deg per joint around the auto ready pose.
 Combinations of J2/J4/J6 changed the weighted residual by only 2-6 sigma-units per degree over 768
 residuals, yet moved the hands at the check pose by 1-2 mm per degree fore-aft, left and right in
 opposite directions -- the operator saw the left hand ahead of the right after applying the result.
@@ -27,12 +27,12 @@ HAND_MOVE_WARN_MM_PER_UNIT = 1.0
 
 
 def _parameter_layout(opt, q_arm_offset, q_head_offset, active_arms):
-    """(labels, unit scale to rad/m, where each parameter goes) for the parameters Step 2 estimated."""
+    """(labels, unit scale to rad/m, where each parameter goes) for the parameters Step 3 estimated."""
     labels, scale, slots = [], [], []
     n_arm = len(q_arm_offset)
     arm_sides = [s for s in ARM_SIDES if s in active_arms]
     for k in range(n_arm):
-        side = arm_sides[k // 7] if len(arm_sides) > 1 else arm_sides[0]
+        side = arm_sides[k // 7]
         labels.append(f"{side[0].upper()}J{k % 7}")
         scale.append(np.pi / 180.0)
         slots.append(("arm", k))
@@ -86,9 +86,9 @@ def _hand_positions_mm(opt, reference_q_arm, q_arm_offset):
     return np.concatenate(out)
 
 
-def step2_weak_directions(opt, q_arm_list, q_head_list, T_meas_list, q_arm_offset, q_head_offset, xi_cam,
+def step3_weak_directions(opt, q_arm_list, q_head_list, T_meas_list, q_arm_offset, q_head_offset, xi_cam,
                           active_arms, reference_q_arm=None, n_dirs=4):
-    """SVD of the noise-weighted Step 2 Jacobian at the solution, in units of 1 deg (angles) / 1 mm
+    """SVD of the noise-weighted Step 3 Jacobian at the solution, in units of 1 deg (angles) / 1 mm
     (camera translation). Returns the n_dirs weakest combinations with, per unit step, the rise of the
     weighted residual RMS (in noise sigmas) and, if reference_q_arm is given, the hand displacement at
     that pose (torso frame, mm). Head and camera terms do not move the hands, only arm offsets do.
@@ -168,8 +168,8 @@ def weak_directions_needing_attention(report):
 
 
 def format_weak_directions(report):
-    """Log lines for the report (English, like the other Step 2 logs)."""
-    lines = [f"[INFO] Step 2 observability: {report['n_residuals']} weighted residuals, RMS "
+    """Log lines for the report (English, like the other Step 3 logs)."""
+    lines = [f"[INFO] Step 3 observability: {report['n_residuals']} weighted residuals, RMS "
              f"{report['residual_rms_sigma']:.2f} sigma. Weakest offset combinations (unit = 1 deg / 1 mm):"]
     for d in report["weak_directions"]:
         comp = ", ".join(f"{k} {v:+.2f}" for k, v in d["components"].items())
@@ -182,7 +182,7 @@ def format_weak_directions(report):
     flagged = weak_directions_needing_attention(report)
     if flagged:
         worst = max(m for _, m in flagged)
-        lines.append(f"[WARN] Step 2 poses barely constrain {len(flagged)} offset combination(s) that move a hand at the "
+        lines.append(f"[WARN] Step 3 poses barely constrain {len(flagged)} offset combination(s) that move a hand at the "
                      f"check pose by up to {worst:.1f} mm per degree; the check pose can be off even with a small "
-                     f"Step 2 residual (poses outside the Step 2 sample range).")
+                     f"Step 3 residual (poses outside the Step 3 sample range).")
     return lines

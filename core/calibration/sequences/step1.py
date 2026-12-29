@@ -105,12 +105,14 @@ def _execute_step1_sequence(
             status_callback(val)
 
     def emit_bracket(data: dict):
+        data["last_pass"] = passes      # the UI shows a result's plot once, at the arm's last pass
         if context:
             context.complete("bracket_" + str(len(context.result.completed)), data)
         if bracket_finished_callback:
             bracket_finished_callback(data)
 
     def emit_joint(data: dict):
+        data["last_pass"] = passes
         if context:
             context.complete("joint_" + str(len(context.result.completed)), data)
         if joint_finished_callback:
@@ -162,9 +164,12 @@ def _execute_step1_sequence(
         # bracket. A third pass had no extra logic: it re-swept already-converged joints and
         # overwrote the pass1-vs-pass2 comparison plots.
         MAX_PASSES = 2
-        for pass_idx in range(1, MAX_PASSES + 1):
+        # v1.2 takes one pass (user, 2026-12-02): J5 and J3 converge or the run stops, and the bracket and J6 are
+        # swept after both, so a second pass only repeated the bracket sweeps (about 1 min per arm).
+        passes = 1 if (not is_v13 and WRIST_YAW2_SOURCE == "bracket_sweeps") else MAX_PASSES
+        for pass_idx in range(1, passes + 1):
             log("\n" + "=" * 50)
-            log(f"   STARTING PASS {pass_idx}/{MAX_PASSES} FOR {arm_side.upper()} ARM")
+            log(f"   STARTING PASS {pass_idx}/{passes} FOR {arm_side.upper()} ARM")
             log("=" * 50 + "\n")
             log(f"[INFO] Detected Robot Version: {version_num} (is_v1.3: {is_v13})")
 
@@ -474,10 +479,62 @@ def _execute_step1_sequence(
                 if is_stopped():
                     return
 
-                # 2. Marker Bracket Sweeps (Axis 4, 6, 5) with calibrated J5
+                # 2. Calibrate J3 Elbow. Before the bracket sweeps since 2026-12-02 (user): the bracket and J6 are then
+                # taken once, after both joints, instead of again in a second pass (it was J5 -> bracket -> J3).
+                pass1_res_elbow = pass1_joint_results.get("elbow")
+                if pass_idx == 2 and pass1_res_elbow and pass1_res_elbow.get("converged", False):
+                    log(f"[FULL AUTO 2/3] J3 (Elbow) converged in Pass 1 ({pass1_res_elbow['recommended_joint_offset']:.4f}°). Skipping Pass 2 sweep.")
+                    opt_elbow = pass1_res_elbow["recommended_joint_offset"]
+                    joint_calibrator.joint_offsets[arm_side]["elbow"] = opt_elbow
+                    marker_calibrator.joint_offsets[arm_side]["elbow"] = opt_elbow
+                    joint_offsets_store[arm_side]["joint3"] = opt_elbow
+                    emit_joint(pass1_res_elbow)
+                else:
+                    marker_calibrator.current_calib_mode = None
+                    joint_calibrator.current_calib_mode = "elbow"
+                    log("[FULL AUTO 2/3] Sweeping Elbow (Joint 3)...")
+                    if not joint_calibrator.perform_move_to_ready_pose(arm_side, "elbow", log_callback=log):
+                        raise RuntimeError(f"Failed to move to ready pose for elbow on {arm_side} arm")
+                    if is_stopped():
+                        return
+
+                    joint_res_elbow = joint_calibrator.perform_joint_calibration(
+                        arm_side, "elbow",
+                        log_callback=log,
+                        status_callback=emit_status,
+                        current_offset_deg=joint_offsets_store[arm_side]["joint3"],
+                        save_debug=save_debug,
+                        pass_idx=pass_idx,
+                        pass1_res=pass1_res_elbow
+                    )
+                    require_converged_joint(joint_res_elbow, context, f"{arm_side}_elbow")
+                    if pass_idx == 1:
+                        pass1_joint_results["elbow"] = joint_res_elbow
+                    joint_res_elbow['arm_side'] = arm_side
+                    joint_res_elbow['mode'] = "elbow"
+                    joint_res_elbow['pass_idx'] = pass_idx
+
+                    opt_elbow = joint_res_elbow["recommended_joint_offset"]
+                    joint_calibrator.joint_offsets[arm_side]["elbow"] = opt_elbow
+                    marker_calibrator.joint_offsets[arm_side]["elbow"] = opt_elbow
+                    joint_offsets_store[arm_side]["joint3"] = opt_elbow
+
+                    plot_path = joint_calibrator.save_calibration_comparison_plot(
+                        arm_side, "elbow", pass1_res_elbow if pass1_res_elbow else joint_res_elbow, joint_res_elbow,
+                        log_callback=log, force_overwrite=True
+                    )
+                    if plot_path:
+                        joint_res_elbow['plot_path_combined'] = plot_path
+
+                    emit_joint(joint_res_elbow)
+                    _wait(0.5)
+                if is_stopped():
+                    return
+
+                # 3. Marker Bracket Sweeps (Axis 4, 6, 5) with calibrated J5 and J3
                 joint_calibrator.current_calib_mode = None
                 marker_calibrator.current_calib_mode = "marker"
-                log(f"[FULL AUTO 2/3] Performing Marker Bracket Sweeps for v1.2 {arm_side} arm (Pass {pass_idx}/2)...")
+                log(f"[FULL AUTO 3/3] Performing Marker Bracket Sweeps for v1.2 {arm_side} arm (Pass {pass_idx}/{passes})...")
                 log(f"[FULL AUTO] Moving {arm_side} arm to ready pose...")
                 if not marker_calibrator.perform_move_to_ready_pose(arm_side, log_callback=log):
                     raise RuntimeError(f"Failed to move to marker ready pose on {arm_side} arm")
@@ -539,8 +596,7 @@ def _execute_step1_sequence(
                 pass1_res_yaw2 = pass1_joint_results.get("wrist_yaw2")
                 if WRIST_YAW2_SOURCE == "bracket_sweeps":
                     # From the axis-6 / axis-5 bracket sweeps just taken (see WRIST_YAW2_SOURCE):
-                    # no robot motion, so it is recomputed every pass and the pass evaluation
-                    # below compares the two passes' values.
+                    # no robot motion, so it is recomputed whenever the bracket is swept.
                     log(f"\n[FULL AUTO] Computing J6 (Wrist Yaw 2) from the bracket J6/J5 sweeps...")
                     joint_res_roll = joint_calibrator.wrist_yaw2_from_bracket_sweeps(
                         arm_side, res_6, res_5, log_callback=log, pass_idx=pass_idx
@@ -627,55 +683,6 @@ def _execute_step1_sequence(
                     if is_stopped():
                         return
 
-                # 5. Calibrate J3 Elbow
-                pass1_res_elbow = pass1_joint_results.get("elbow")
-                if pass_idx == 2 and pass1_res_elbow and pass1_res_elbow.get("converged", False):
-                    log(f"[FULL AUTO 3/3] J3 (Elbow) converged in Pass 1 ({pass1_res_elbow['recommended_joint_offset']:.4f}°). Skipping Pass 2 sweep.")
-                    opt_elbow = pass1_res_elbow["recommended_joint_offset"]
-                    joint_calibrator.joint_offsets[arm_side]["elbow"] = opt_elbow
-                    marker_calibrator.joint_offsets[arm_side]["elbow"] = opt_elbow
-                    joint_offsets_store[arm_side]["joint3"] = opt_elbow
-                    emit_joint(pass1_res_elbow)
-                else:
-                    marker_calibrator.current_calib_mode = None
-                    joint_calibrator.current_calib_mode = "elbow"
-                    log("[FULL AUTO 3/3] Sweeping Elbow (Joint 3)...")
-                    if not joint_calibrator.perform_move_to_ready_pose(arm_side, "elbow", log_callback=log):
-                        raise RuntimeError(f"Failed to move to ready pose for elbow on {arm_side} arm")
-                    if is_stopped():
-                        return
-
-                    joint_res_elbow = joint_calibrator.perform_joint_calibration(
-                        arm_side, "elbow",
-                        log_callback=log,
-                        status_callback=emit_status,
-                        current_offset_deg=joint_offsets_store[arm_side]["joint3"],
-                        save_debug=save_debug,
-                        pass_idx=pass_idx,
-                        pass1_res=pass1_res_elbow
-                    )
-                    require_converged_joint(joint_res_elbow, context, f"{arm_side}_elbow")
-                    if pass_idx == 1:
-                        pass1_joint_results["elbow"] = joint_res_elbow
-                    joint_res_elbow['arm_side'] = arm_side
-                    joint_res_elbow['mode'] = "elbow"
-                    joint_res_elbow['pass_idx'] = pass_idx
-
-                    opt_elbow = joint_res_elbow["recommended_joint_offset"]
-                    joint_calibrator.joint_offsets[arm_side]["elbow"] = opt_elbow
-                    marker_calibrator.joint_offsets[arm_side]["elbow"] = opt_elbow
-                    joint_offsets_store[arm_side]["joint3"] = opt_elbow
-
-                    plot_path = joint_calibrator.save_calibration_comparison_plot(
-                        arm_side, "elbow", pass1_res_elbow if pass1_res_elbow else joint_res_elbow, joint_res_elbow,
-                        log_callback=log, force_overwrite=True
-                    )
-                    if plot_path:
-                        joint_res_elbow['plot_path_combined'] = plot_path
-
-                    emit_joint(joint_res_elbow)
-                    _wait(0.5)
-
             # Pass Evaluation & Convergence Check
             j6_change = abs(joint_offsets_store[arm_side]["joint6"] - prev_j6)
             j5_change = abs(joint_offsets_store[arm_side]["joint5"] - prev_j5)
@@ -725,6 +732,11 @@ def _execute_step1_sequence(
                         f"(J6: {j6_change:.3f}°, J5: {j5_change:.3f}°, J3: {j3_change:.3f}°, "
                         f"bracket pos: {pos_change:.3f} mm, bracket rot: {rot_change:.3f}°; "
                         f"limits 0.10° / 0.5 mm / 0.15°). Keeping Pass {pass_idx} values.")
+                    if context:
+                        context.checkpoint(f"pass_change_{arm_side}", {
+                            "joint6_deg": float(j6_change), "joint5_deg": float(j5_change),
+                            "joint3_deg": float(j3_change), "bracket_pos_mm": float(pos_change),
+                            "bracket_rot_deg": float(rot_change)})
 
             # Update prev values for next pass check
             prev_j6 = joint_offsets_store[arm_side]["joint6"]

@@ -25,10 +25,10 @@ ARM_OPTIMIZATION_NDOF = {14, 16, 20, 22}
 HEAD_OPTIMIZATION_NDOF = {2, 16, 22}
 CAMERA_OPTIMIZATION_NDOF = {6, 20, 22}
 
-# Step 1.5's Head Pan/Tilt anchor in Step 2: treated like camera rotation
+# Step 2's Head Pan/Tilt anchor in Step 3: treated like camera rotation
 # (DEFAULT_LAMBDA_CAM_ROT-scale soft pull + a few-degree hard bound), NOT like
-# the Step-1-grade arm anchors (1e7 + 0.05 deg) -- Step 1.5's own accuracy has
-# real identifiability limits (see HeadCameraCalibrator._compute_head_camera_solution),
+# the Step-1-grade arm anchors (1e7 + 0.05 deg) -- Step 2's own accuracy has
+# real identifiability limits (see HeadCameraCalibrator._solve_head_camera),
 # so locking this hard would just force its residual error into other DOFs.
 # weight would be mis-calibrated for any actual sensor noise level other than
 # the one it happened to be tuned against.
@@ -53,32 +53,32 @@ CAMERA_OPTIMIZATION_NDOF = {6, 20, 22}
 # 2026-09-14 update: Pan and Tilt do NOT share the same identifiability
 # situation, so they must not share the same anchor strength either.
 #   - Head Tilt is coupled with Camera mount Y-rotation by an EXACT gauge
-#     degeneracy (only their sum is observable) that persists in Step 2's own
-#     H-matrix (confirmed by eigendecomposition: this is Step 2's single
+#     degeneracy (only their sum is observable) that persists in Step 3's own
+#     H-matrix (confirmed by eigendecomposition: this is Step 3's single
 #     weakest direction even with all 64 poses). A tight anchor is genuinely
-#     needed here -- Step 2's own data cannot resolve it either.
-#   - Head Pan is coupled with marker position ONLY in Step 1.5's single
+#     needed here -- Step 3's own data cannot resolve it either.
+#   - Head Pan is coupled with marker position ONLY in Step 2's single
 #     stationary-marker sweep (a pure rotation-phase symmetry: with only one
 #     marker pose family, Pan and the marker's position trade off exactly).
-#     That specific ambiguity does not exist in Step 2: Step 2 observes the
+#     That specific ambiguity does not exist in Step 3: Step 3 observes the
 #     marker across 64 kinematically-diverse arm poses, so Pan is NOT among
-#     Step 2's weak eigen-directions (confirmed by the same eigendecomposition
-#     above -- only Cam.rx/Head.tilt and J0-common-mode are weak). Step 1.5's
+#     Step 3's weak eigen-directions (confirmed by the same eigendecomposition
+#     above -- only Cam.rx/Head.tilt and J0-common-mode are weak). Step 2's
 #     Pan estimate can therefore be off by several degrees on a bad run (pure
-#     noise along its own degenerate direction) while Step 2 can still recover
+#     noise along its own degenerate direction) while Step 3 can still recover
 #     the true value on its own. A tight anchor on Pan does not help; it
-#     actively locks in Step 1.5's noise and prevents Step 2 from correcting
-#     it (observed live: Step 1.5 Pan off by 3.7 deg, HEAD_ANCHOR_BOUND_DEG=2
-#     deg clamped Step 2's result to the anchor boundary, reproducing almost
-#     exactly Step 1.5's own error instead of fixing it).
+#     actively locks in Step 2's noise and prevents Step 3 from correcting
+#     it (observed live: Step 2 Pan off by 3.7 deg, HEAD_ANCHOR_BOUND_DEG=2
+#     deg clamped Step 3's result to the anchor boundary, reproducing almost
+#     exactly Step 2's own error instead of fixing it).
 #
 # 2026-09-14 follow-up (two rounds, both confirmed live): after splitting Pan
 # out (above), a live-sim run showed Tilt itself getting dragged the full
-# HEAD_ANCHOR_BOUND_DEG_TILT=2 deg away from Step 1.5's own (good, 0.3
+# HEAD_ANCHOR_BOUND_DEG_TILT=2 deg away from Step 2's own (good, 0.3
 # deg-accurate) estimate, all the way to the anchor's hard boundary, during
 # Pass 1's very first QP solve, at the original weight=100. Raising the
 # weight to 2000 (matching J0_COMMON_WEIGHT_REF's order of magnitude) reduced
-# but did not eliminate the pull -- Tilt still drifted off Step 1.5's estimate
+# but did not eliminate the pull -- Tilt still drifted off Step 2's estimate
 # (just no longer far enough to hit the bound), confirming this is a real,
 # systematic bias (most likely leftover unexplained residual from other
 # known-imperfect estimates -- J6's irreducible ~0.5-0.6 deg bracket-roll
@@ -89,11 +89,11 @@ CAMERA_OPTIMIZATION_NDOF = {6, 20, 22}
 #
 # Unlike Pan, this is expected: the Tilt/Camera-rotation degeneracy is a
 # structural property of the head kinematic chain itself (proven exact,
-# independent of which/how many arm poses Step 2 observes), so Step 2 has
+# independent of which/how many arm poses Step 3 observes), so Step 3 has
 # ZERO genuine information to add here, unlike Pan where more pose diversity
-# genuinely breaks the ambiguity. Since Step 2 cannot legitimately improve on
-# Step 1.5's Tilt estimate, treat it like the Step-1-grade J3/J5/J6 anchors
-# (near-hard lock) rather than a loose prior meant to let Step 2 refine it.
+# genuinely breaks the ambiguity. Since Step 3 cannot legitimately improve on
+# Step 2's Tilt estimate, treat it like the Step-1-grade J3/J5/J6 anchors
+# (near-hard lock) rather than a loose prior meant to let Step 3 refine it.
 HEAD_ANCHOR_WEIGHT_TILT = 2.0e6
 HEAD_ANCHOR_BOUND_DEG_TILT = 2.0
 HEAD_ANCHOR_WEIGHT_PAN = 5.0
@@ -314,11 +314,12 @@ def se3_log(T):
             [-w[1], w[0], 0],
         ]) / theta
 
+        # w_hat is the unit-axis matrix, so V^-1 = I - (theta/2) K + (1 - (theta/2) / tan(theta/2)) K^2.
+        # Until 2026-12-01 the unnormalized coefficients were used: the part of v normal to the axis turned 28.6 deg.
         A = (
             np.eye(3)
-            - 0.5 * w_hat
-            + (1 / theta**2)
-            * (1 - theta / (2 * np.tan(theta / 2)))
+            - 0.5 * theta * w_hat
+            + (1 - theta / (2 * np.tan(theta / 2)))
             * (w_hat @ w_hat)
         )
         v = A @ t
@@ -417,18 +418,20 @@ class QPCalibrationOptimizer:
         self.robot = robot
         self.dyn_model = robot.get_dynamics()
         self.model = robot.model()
+        if list(active_arms) != list(ARM_SIDES):
+            raise ValueError(f"QPCalibrationOptimizer solves both arms {list(ARM_SIDES)}; got {list(active_arms)}")
         self.active_arms = active_arms
-        # Pull of Step 1.5's head tilt (step2.head_tilt_anchor_weight). 2026-11-13: held at 2e6 the tilt of a
-        # Step 1.5 run whose left marker sat on its +-20 mm box (0.76 deg) dragged both J0 along (right +0.22 deg).
+        # Pull of Step 2's head tilt (step3.head_tilt_anchor_weight). 2026-11-13: held at 2e6 the tilt of a
+        # Step 2 run whose left marker sat on its +-20 mm box (0.76 deg) dragged both J0 along (right +0.22 deg).
         self.head_anchor_weight_tilt = float(head_anchor_weight_tilt)
         self.apply_joint_offset_limits = apply_joint_offset_limits
         self.joint_offsets_to_apply = joint_offsets_to_apply
-        # anchor_joint6=False: J6 is solved from the Step 2 poses instead of being held at Step 1's
+        # anchor_joint6=False: J6 is solved from the Step 3 poses instead of being held at Step 1's
         # value. Only meaningful with camera_pos_range_m: with the camera free, J4 and the camera
         # height absorb a J6 change and the poses barely tell J6 values apart (2026-10-08).
         self.anchor_joint6 = anchor_joint6
         # anchor_joint5=False (v1.3 with the camera range): Step 1's J5 comes from the J6 circle normal, which on the
-        # first v1.3 robot sat 5-7 deg off the marker rotation axis; held, Step 2 left 2.5-4 deg about J5 (2026-10-23).
+        # first v1.3 robot sat 5-7 deg off the marker rotation axis; held, Step 3 left 2.5-4 deg about J5 (2026-10-23).
         self.anchor_joint5 = anchor_joint5
         # Head-mounted camera: rotation about the camera x axis (= head tilt axis) and y axis
         # (= head pan axis) points the camera exactly like the head joints. Convention (notion
@@ -453,7 +456,7 @@ class QPCalibrationOptimizer:
         self.eps = eps
         self.lambda_cam_pos = lambda_cam_pos
         self.lambda_cam_rot = lambda_cam_rot
-        # min_rot_noise_std_rad: floor on the estimated orientation noise (step2.min_rot_noise_deg).
+        # min_rot_noise_std_rad: floor on the estimated orientation noise (step3.min_rot_noise_deg).
         # The data weight is 1/sigma; without a floor a joint that absorbs an orientation bias
         # lowers sigma_rot and so raises its own pull (2026-09-29, D405: J4 by up to 1.6 deg).
         noise_kwargs = {}
@@ -476,7 +479,7 @@ class QPCalibrationOptimizer:
         # camera_pos_range_m: [low, high] per mount-link axis by which the camera position may differ
         # from the nominal; all three camera rotations are then held at the nominal. The bounds act
         # on xi, which is in the camera frame, so they are taken along the mount-link axes nearest the
-        # nominal rotation: the nominal carries Step 1.5's optical-axis rotation (2026-10-16, up to its
+        # nominal rotation: the nominal carries Step 2's optical-axis rotation (2026-10-16, up to its
         # 5 deg bound), which turns the box by that angle (0.65 deg: 0.03 mm at the corners of a 3 mm range).
         self.camera_pos_xi_low = self.camera_pos_xi_high = None
         if camera_pos_range_m is not None:
@@ -525,67 +528,46 @@ class QPCalibrationOptimizer:
 
             if getattr(self, 'apply_joint_offset_limits', False) and getattr(self, 'joint_offsets_to_apply', None) is not None:
                 jo = self.joint_offsets_to_apply  
-                if len(self.active_arms) == 1:
-                    side = self.active_arms[0]
-                    j3_val = jo.get(side, {}).get("joint3", 0.0)
-                    j5_val = jo.get(side, {}).get("joint5", 0.0)
-                    j6_val = jo.get(side, {}).get("joint6", 0.0)
-                    
-                    v1_j3 = (-j3_val - 0.05) * D2R
-                    v2_j3 = (-j3_val + 0.05) * D2R
-                    q_lower[3] = min(v1_j3, v2_j3)
-                    q_upper[3] = max(v1_j3, v2_j3)
+                r_j3 = jo.get("right", {}).get("joint3", 0.0)
+                l_j3 = jo.get("left", {}).get("joint3", 0.0)
 
-                    v1_j5 = (-j5_val - 0.05) * D2R
-                    v2_j5 = (-j5_val + 0.05) * D2R
-                    q_lower[5] = min(v1_j5, v2_j5)
-                    q_upper[5] = max(v1_j5, v2_j5)
+                v1_r3 = (-r_j3 - 0.05) * D2R
+                v2_r3 = (-r_j3 + 0.05) * D2R
+                q_lower[3] = min(v1_r3, v2_r3)
+                q_upper[3] = max(v1_r3, v2_r3)
 
-                    v1_j6 = (-j6_val - 0.05) * D2R
-                    v2_j6 = (-j6_val + 0.05) * D2R
-                    q_lower[6] = min(v1_j6, v2_j6)
-                    q_upper[6] = max(v1_j6, v2_j6)
-                else:
-                    r_j3 = jo.get("right", {}).get("joint3", 0.0)
-                    l_j3 = jo.get("left", {}).get("joint3", 0.0)
+                v1_l3 = (-l_j3 - 0.05) * D2R
+                v2_l3 = (-l_j3 + 0.05) * D2R
+                q_lower[10] = min(v1_l3, v2_l3)
+                q_upper[10] = max(v1_l3, v2_l3)
 
-                    v1_r3 = (-r_j3 - 0.05) * D2R
-                    v2_r3 = (-r_j3 + 0.05) * D2R
-                    q_lower[3] = min(v1_r3, v2_r3)
-                    q_upper[3] = max(v1_r3, v2_r3)
-
-                    v1_l3 = (-l_j3 - 0.05) * D2R
-                    v2_l3 = (-l_j3 + 0.05) * D2R
-                    q_lower[10] = min(v1_l3, v2_l3)
-                    q_upper[10] = max(v1_l3, v2_l3)
-
-                    r_j5 = jo.get("right", {}).get("joint5", 0.0)
-                    l_j5 = jo.get("left", {}).get("joint5", 0.0)
+                r_j5 = jo.get("right", {}).get("joint5", 0.0)
+                l_j5 = jo.get("left", {}).get("joint5", 0.0)
                         
-                    v1_r5 = (-r_j5 - 0.05) * D2R
-                    v2_r5 = (-r_j5 + 0.05) * D2R
-                    q_lower[5] = min(v1_r5, v2_r5)
-                    q_upper[5] = max(v1_r5, v2_r5)
+                v1_r5 = (-r_j5 - 0.05) * D2R
+                v2_r5 = (-r_j5 + 0.05) * D2R
+                q_lower[5] = min(v1_r5, v2_r5)
+                q_upper[5] = max(v1_r5, v2_r5)
 
-                    v1_l5 = (-l_j5 - 0.05) * D2R
-                    v2_l5 = (-l_j5 + 0.05) * D2R
-                    q_lower[12] = min(v1_l5, v2_l5)
-                    q_upper[12] = max(v1_l5, v2_l5)
+                v1_l5 = (-l_j5 - 0.05) * D2R
+                v2_l5 = (-l_j5 + 0.05) * D2R
+                q_lower[12] = min(v1_l5, v2_l5)
+                q_upper[12] = max(v1_l5, v2_l5)
 
-                    r_j6 = jo.get("right", {}).get("joint6", 0.0)
-                    l_j6 = jo.get("left", {}).get("joint6", 0.0)
+                r_j6 = jo.get("right", {}).get("joint6", 0.0)
+                l_j6 = jo.get("left", {}).get("joint6", 0.0)
 
-                    v1_r6 = (-r_j6 - 0.05) * D2R
-                    v2_r6 = (-r_j6 + 0.05) * D2R
+                v1_r6 = (-r_j6 - 0.05) * D2R
+                v2_r6 = (-r_j6 + 0.05) * D2R
 
-                    q_lower[6] = min(v1_r6, v2_r6)
-                    q_upper[6] = max(v1_r6, v2_r6)
+                q_lower[6] = min(v1_r6, v2_r6)
+                q_upper[6] = max(v1_r6, v2_r6)
 
-                    v1_l6 = (-l_j6 - 0.05) * D2R
-                    v2_l6 = (-l_j6 + 0.05) * D2R
+                v1_l6 = (-l_j6 - 0.05) * D2R
+                v2_l6 = (-l_j6 + 0.05) * D2R
 
-                    q_lower[13] = min(v1_l6, v2_l6)
-                    q_upper[13] = max(v1_l6, v2_l6)
+                q_lower[13] = min(v1_l6, v2_l6)
+                q_upper[13] = max(v1_l6, v2_l6)
 
                 if not self.anchor_joint6:
                     for idx in range(6, arm_dim, 7):
@@ -602,8 +584,8 @@ class QPCalibrationOptimizer:
             if getattr(self, 'apply_joint_offset_limits', False) and getattr(self, 'joint_offsets_to_apply', None) is not None:
                 head_jo = self.joint_offsets_to_apply.get("head")
             if head_jo is not None:
-                # Head Pan/Tilt come from Step 1.5's joint least-squares, but
-                # (unlike J3/J5/J6, which Step 1 nails to ~0.06 deg) Step 1.5's own
+                # Head Pan/Tilt come from Step 2's joint least-squares, but
+                # (unlike J3/J5/J6, which Step 1 nails to ~0.06 deg) Step 2's own
                 # accuracy is limited by real identifiability gaps (Pan offset is
                 # exactly degenerate with the not-yet-calibrated marker position;
                 # Tilt/camera-rotation is only weakly conditioned) -- residual
@@ -611,7 +593,7 @@ class QPCalibrationOptimizer:
                 # the sweep and tightening the position bound. Treat it like
                 # camera rotation (HEAD_ANCHOR_BOUND_DEG, soft weight below) rather
                 # than like the Step-1-grade arm joints: a loose safety rail, not
-                # a hard lock, so Step 2's own data can still refine it.
+                # a hard lock, so Step 3's own data can still refine it.
                 pan_val = head_jo.get("pan", 0.0) * D2R
                 tilt_val = head_jo.get("tilt", 0.0) * D2R
                 lower_parts.append(np.array([pan_val - HEAD_ANCHOR_BOUND_DEG_PAN * D2R, tilt_val - HEAD_ANCHOR_BOUND_DEG_TILT * D2R]))
@@ -949,16 +931,7 @@ class QPCalibrationOptimizer:
                 if arm_side not in self.active_arms:
                     continue
 
-                # Handle both single-arm (N, 4, 4) and dual-arm (N, 2, 4, 4) data shapes
-                if T_meas_pair.ndim == 3:
-                    if T_meas_pair.shape == (2, 4, 4):
-                        T_meas = T_meas_pair[side_idx]
-                    else:
-                        T_meas = T_meas_pair
-                elif T_meas_pair.ndim == 2:
-                    T_meas = T_meas_pair
-                else:
-                    T_meas = T_meas_pair[side_idx]
+                T_meas = T_meas_pair[side_idx]
 
                 Jb_joint, _, T_ee_to_marker, T_model = self.evaluate_sample(
                     q_arm,
@@ -1005,29 +978,21 @@ class QPCalibrationOptimizer:
         if getattr(self, 'apply_joint_offset_limits', False) and getattr(self, 'joint_offsets_to_apply', None) is not None:
             jo = self.joint_offsets_to_apply
             anchor_weight = 1e7  # Strong anchor penalty weight locking Step 1 joints to Step 1 calibrated values (< 0.02 deg)
-            # Guard by optimize_arm: when arms are frozen (e.g. Step 2's Pass 2,
+            # Guard by optimize_arm: when arms are frozen (e.g. Step 3's Pass 2,
             # solving only head/camera against arms already fixed at a Pass 1
             # result), H has no arm rows/columns at all -- q_arm_offset is still a
             # full-length array (it's used as a fixed FK input), so checking
             # `idx < len(q_arm_offset)` alone is not a valid bounds check against H
             # and would index past the end of H's actual (arm-less) dimension.
             if self.optimize_arm:
-                if len(self.active_arms) == 1:
-                    side = self.active_arms[0]
-                    anchors = [
-                        (3, -jo.get(side, {}).get("joint3", 0.0) * D2R),
-                        (5, -jo.get(side, {}).get("joint5", 0.0) * D2R),
-                        (6, -jo.get(side, {}).get("joint6", 0.0) * D2R),
-                    ]
-                else:
-                    anchors = [
-                        (3,  -jo.get("right", {}).get("joint3", 0.0) * D2R),
-                        (5,  -jo.get("right", {}).get("joint5", 0.0) * D2R),
-                        (6,  -jo.get("right", {}).get("joint6", 0.0) * D2R),
-                        (10, -jo.get("left", {}).get("joint3", 0.0) * D2R),
-                        (12, -jo.get("left", {}).get("joint5", 0.0) * D2R),
-                        (13, -jo.get("left", {}).get("joint6", 0.0) * D2R),
-                    ]
+                anchors = [
+                    (3,  -jo.get("right", {}).get("joint3", 0.0) * D2R),
+                    (5,  -jo.get("right", {}).get("joint5", 0.0) * D2R),
+                    (6,  -jo.get("right", {}).get("joint6", 0.0) * D2R),
+                    (10, -jo.get("left", {}).get("joint3", 0.0) * D2R),
+                    (12, -jo.get("left", {}).get("joint5", 0.0) * D2R),
+                    (13, -jo.get("left", {}).get("joint6", 0.0) * D2R),
+                ]
                 if not self.anchor_joint6:
                     anchors = [(idx, target_val) for idx, target_val in anchors if idx % 7 != 6]
                 if not self.anchor_joint5:
@@ -1039,11 +1004,11 @@ class QPCalibrationOptimizer:
                         H[idx, idx] += anchor_weight
                         g[idx] += -anchor_weight * (cur_val - target_val)
 
-            # Head Pan/Tilt were jointly identified in Step 1.5 (raw-point
+            # Head Pan/Tilt were jointly identified in Step 2 (raw-point
             # least-squares against real FK), but with real residual identifiability
             # limits (see HEAD_ANCHOR_WEIGHT/HEAD_ANCHOR_BOUND_DEG above) -- use a
             # soft prior at the same scale as camera rotation's lambda_cam_rot, not
-            # the hard 1e7 lock used for Step-1-grade J3/J5/J6, so Step 2's own
+            # the hard 1e7 lock used for Step-1-grade J3/J5/J6, so Step 3's own
             # 64-pose data can still pull Head Pan/Tilt closer to the true value.
             head_jo = jo.get("head")
             if self.optimize_head and head_jo is not None and q_head_offset is not None:
@@ -1066,43 +1031,36 @@ class QPCalibrationOptimizer:
         # data weight ~50000), allowing true joint offsets to be estimated with 100% freedom
         # while preventing null-space drift.
         if self.optimize_arm:
-            if len(self.active_arms) == 1:
-                null_damped = [(0, 3.0), (2, 15.0), (4, 15.0)]
-                for idx, damp_w in null_damped:
-                    if idx < len(q_arm_offset):
-                        H[idx, idx] += damp_w
-                        g[idx] += -damp_w * q_arm_offset[idx]
-            else:
-                null_damped = [
-                    (2, 15.0), (4, 15.0),    # Right arm J2, J4
-                    (9, 15.0), (11, 15.0),   # Left arm J2, J4
-                ]
-                for idx, damp_w in null_damped:
-                    if idx < len(q_arm_offset):
-                        H[idx, idx] += damp_w
-                        g[idx] += -damp_w * q_arm_offset[idx]
+            null_damped = [
+                (2, 15.0), (4, 15.0),    # Right arm J2, J4
+                (9, 15.0), (11, 15.0),   # Left arm J2, J4
+            ]
+            for idx, damp_w in null_damped:
+                if idx < len(q_arm_offset):
+                    H[idx, idx] += damp_w
+                    g[idx] += -damp_w * q_arm_offset[idx]
 
-                # J0's null-space valley (shared with Head Tilt / camera rotation) was
-                # empirically confirmed via eigendecomposition of the real assembled H
-                # matrix to be a COMMON-MODE direction: R.J0 and L.J0 drift together
-                # (same sign, near-equal magnitude), not independently. Penalizing each
-                # J0 toward zero independently (the old approach) would bias genuine,
-                # uncorrelated left/right shoulder offsets toward zero even when large
-                # and real. Penalizing only the common mode (R.J0 + L.J0) leaves the
-                # differential mode -- which carries the genuine independent per-arm
-                # signal -- completely free, while still damping the specific shared
-                # direction that can leak Head Tilt/camera rotation error into both
-                # shoulders at once.
-                j0_common_weight = J0_COMMON_WEIGHT_REF
-                r_idx, l_idx = 0, 7
-                if r_idx < len(q_arm_offset) and l_idx < len(q_arm_offset):
-                    common = q_arm_offset[r_idx] + q_arm_offset[l_idx]
-                    H[r_idx, r_idx] += j0_common_weight
-                    H[l_idx, l_idx] += j0_common_weight
-                    H[r_idx, l_idx] += j0_common_weight
-                    H[l_idx, r_idx] += j0_common_weight
-                    g[r_idx] += -j0_common_weight * common
-                    g[l_idx] += -j0_common_weight * common
+            # J0's null-space valley (shared with Head Tilt / camera rotation) was
+            # empirically confirmed via eigendecomposition of the real assembled H
+            # matrix to be a COMMON-MODE direction: R.J0 and L.J0 drift together
+            # (same sign, near-equal magnitude), not independently. Penalizing each
+            # J0 toward zero independently (the old approach) would bias genuine,
+            # uncorrelated left/right shoulder offsets toward zero even when large
+            # and real. Penalizing only the common mode (R.J0 + L.J0) leaves the
+            # differential mode -- which carries the genuine independent per-arm
+            # signal -- completely free, while still damping the specific shared
+            # direction that can leak Head Tilt/camera rotation error into both
+            # shoulders at once.
+            j0_common_weight = J0_COMMON_WEIGHT_REF
+            r_idx, l_idx = 0, 7
+            if r_idx < len(q_arm_offset) and l_idx < len(q_arm_offset):
+                common = q_arm_offset[r_idx] + q_arm_offset[l_idx]
+                H[r_idx, r_idx] += j0_common_weight
+                H[l_idx, l_idx] += j0_common_weight
+                H[r_idx, l_idx] += j0_common_weight
+                H[l_idx, r_idx] += j0_common_weight
+                g[r_idx] += -j0_common_weight * common
+                g[l_idx] += -j0_common_weight * common
 
 
 

@@ -1,0 +1,4 @@
+# UI Dropdown and Form Options Configuration
+robot_models:
+  - "a"
+  - "m"

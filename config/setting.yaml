@@ -6,7 +6,7 @@ camera:
   head_base_to_cam: [0.098, 0.009, 0.012, -90.0, 0.0, -90.0]
   head_base_to_cam_nominal: [0.098, 0.009, 0.012, -90.0, 0.0, -90.0]
   height: 720
-  mount_to_cam: [0.0443, 0.008998274631868192, 0.06337516362471342, -90.0, 0.2635, -90.0]
+  mount_to_cam: [0.04382185962582091, 0.009481893579254896, 0.06275823824473989, -90.0, 0.108, -90.0]
   mount_to_cam_nominal: [0.0433, 0.009, 0.063, -90.0, 0.0, -90.0]
   width: 1280
 joint_offset:
@@ -22,17 +22,19 @@ joint_offset:
     pan: 0.0
     tilt: 0.0
 marker:
-  Tf_to_marker_left: [0.067, 0.0, 0.0, 90.0, 0.0, -90.0]
+  Tf_to_marker_left: [-6.613092715395707e-18, 0.054, -0.048294823899614606, 89.99999999999999, 0.03305659146079119, 0.0]
   Tf_to_marker_left_v12: [0.0, 0.054, -0.048, 90.0, 0.0, 0.0]
   Tf_to_marker_left_v13: [0.067, 0.0, 0.0, 90.0, 0.0, -90.0]
-  Tf_to_marker_right: [0.067, 0.0, 0.0, 90.0, 0.0, -90.0]
+  Tf_to_marker_right: [6.613092715395707e-18, -0.054, -0.048294823899614606, 90.0, 0.03305659146079119, 180.0]
   Tf_to_marker_right_v12: [0.0, -0.054, -0.048, 90.0, 0.0, 180.0]
   Tf_to_marker_right_v13: [0.067, 0.0, 0.0, 90.0, 0.0, -90.0]
+  bracket_symmetry: true
+  lock_bracket_y: true
   plate:
     left_ids: [7]
     plate_size_mm: 80.0
     right_ids: [8]
-step2:
+step3:
   min_marker_x_gap_m: 0.11
   min_rot_noise_deg: 0.3
   head_tilt_anchor_weight: 200000.0
@@ -41,3 +43,6 @@ step2:
   wrist_diversity_poses: true
 exposure_check:
   max_marker_jitter_rms_mm: 0.2
+intrinsics:
+  guide_size_ratio_max: 1.2
+  guide_size_ratio_min: 0.8

@@ -1,0 +1,11 @@
+# Camera model for the offline simulation and analysis scripts in scratch/ (a D405 at 1280x720).
+# The app never reads this file: a connected camera uses config/camera_intrinsics/<serial>.yaml or its
+# factory values, and the simulator involves no intrinsics. Values: one D405 unit's calibration (2026-11-26).
+device_name: D405
+camera_matrix:
+- [651.8275602356114, 0.0, 632.6941924381465]
+- [0.0, 651.2264692245626, 360.66990983031025]
+- [0.0, 0.0, 1.0]
+dist_coeffs: [-0.05086345439487884, 0.05449407993614179, -0.0008718057214581236, 0.00042014749014198066, -0.018367667370876736]
+width: 1280
+height: 720

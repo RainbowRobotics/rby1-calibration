@@ -5,7 +5,7 @@ from dataclasses import dataclass
 
 D2R = np.pi / 180.0
 
-# Forward reach of the Step 2 ready pose when there is no head (see move_to_auto_ready_pose).
+# Forward reach of the Step 3 ready pose when there is no head (see move_to_auto_ready_pose).
 HEADLESS_X_REACH_M = 0.34
 
 @dataclass
@@ -124,12 +124,12 @@ def build_incremental_motion_plan(robot, dyn_model, config: AutoCollectionConfig
     """
     현재 자세를 읽어서 X축으로 전진하며 RPY/YZ 오프셋 타겟들과 헤드 트래킹 타겟 각도들을 생성합니다. (최대 2루프, 총 82개 포즈로 구성)
 
-    wrist_diversity: extra poses for head robots (load_step2_wrist_diversity), each
+    wrist_diversity: extra poses for head robots (load_step3_wrist_diversity), each
     {"right": [dJ4, dJ5, dJ6], "left": [...], "head": [dpan, dtilt]} in degrees from the baseline.
     They are appended once, marked optional (a pose that is out of limits or loses a marker is
-    skipped instead of aborting Step 2), and followed by a return to the baseline.
+    skipped instead of aborting Step 3), and followed by a return to the baseline.
 
-    skip_half_steps (setting.yaml step2.skip_half_steps): leave out every half-size step whose
+    skip_half_steps (setting.yaml step3.skip_half_steps): leave out every half-size step whose
     full-size step in the same direction is also in the plan (head 64 -> 44 poses, headless 54 -> 36).
     """
     reset_motion_state()
@@ -390,8 +390,8 @@ def move_to_auto_ready_pose(robot, active_arms, minimum_time=5.0, priority=10, i
 
     # Step 1: Joint Ready Pose (go_to_ready_pose 기준)
     # It exists to put the arms in a known configuration before the Cartesian IK runs. A caller
-    # that knows the arms are already standing at this same ready pose -- Step 2 right after
-    # Step 1.5, which used this very function -- can skip it instead of travelling back and forth.
+    # that knows the arms are already standing at this same ready pose -- Step 3 right after
+    # Step 2, which used this very function -- can skip it instead of travelling back and forth.
     q_torso = np.array([0, 30, -60, 30, 0, 0], dtype=np.float64) * D2R
     
     if "right" in active_arms:
@@ -1020,7 +1020,7 @@ def execute_draw_square_trajectory(robot, active_arms, offset=0.0, log_cb=None):
     return True
 
 
-def move_to_zero_pose(robot, model, arm="both", include_head=True, log_cb=None):
+def move_to_zero_pose(robot, model, include_head=True, log_cb=None):
     """Move robot arms and head to zero joint angle pose."""
     def _log(msg):
         if log_cb:
@@ -1044,8 +1044,8 @@ def move_to_zero_pose(robot, model, arm="both", include_head=True, log_cb=None):
     _log("Moving robot to zero pose...")
     ok = movej(
         robot,
-        right_arm=right_zero_pose if arm in ("right", "both") else None,
-        left_arm=left_zero_pose if arm in ("left", "both") else None,
+        right_arm=right_zero_pose,
+        left_arm=left_zero_pose,
         head=head_zero_pose,
         minimum_time=5,
     )
@@ -1074,7 +1074,7 @@ def verify_and_align_head_at_ready_pose(
     if marker_st is None:
         return True
 
-    _log("[Step2] Verifying marker visibility at the initial ready pose...")
+    _log("[Step3] Verifying marker visibility at the initial ready pose...")
     wait_motion(1.5)
 
     # Check right arm

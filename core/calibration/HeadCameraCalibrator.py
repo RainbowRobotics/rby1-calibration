@@ -16,7 +16,7 @@ R2D = 180.0 / np.pi
 
 class HeadCameraCalibrator(BaseCalibrator):
     """
-    Step 1.5 Calibrator:
+    Step 2 Calibrator:
     Decouples Head Pan/Tilt joints and Camera Extrinsics (mount_to_cam) from the arm/shoulder joints.
     Uses stationary arm markers and sweeps only the head pan and tilt joints.
     """
@@ -43,7 +43,7 @@ class HeadCameraCalibrator(BaseCalibrator):
 
     def perform_move_to_ready_pose(self, arm_side="both", log_callback=None, stop_event=None):
         """
-        Moves the robot to the dual-arm Cartesian Init Pose (same as Step 2)
+        Moves the robot to the dual-arm Cartesian Init Pose (same as Step 3)
         so that both arm markers are positioned in front of the camera.
         """
         if log_callback:
@@ -136,7 +136,6 @@ class HeadCameraCalibrator(BaseCalibrator):
 
     def perform_head_sweep(
         self,
-        arm_side="auto",
         pan_range_deg=15.0,
         tilt_range_deg=10.0,
         num_steps=11,
@@ -157,7 +156,7 @@ class HeadCameraCalibrator(BaseCalibrator):
         3. Solve camera mount rotation (y/z) and Head Pan & Tilt joint zero offsets.
         num_steps only sets the coverage bins used to detect where the marker was out of view.
 
-        With arm_side "auto"/"both" both arm markers are required. A single marker leaves the
+        Both arm markers are required. A single marker leaves the
         head-pan <-> marker-position degeneracy open, and on 2026-09-21 the one-marker (left only)
         runs pushed about 1.5 deg into the J0 common mode of both arms. When either marker is not
         visible at the head centre or drops out of a sweep, the robot returns to the ready pose and
@@ -181,7 +180,6 @@ class HeadCameraCalibrator(BaseCalibrator):
         if log_callback:
             log_callback("=" * 60)
             log_callback(f"[Head-Camera Calib] Commencing Head-Camera Extrinsic Calibration")
-            log_callback(f"  Target Marker Arm : {arm_side}")
             log_callback(f"  Pan Sweep Range   : ±{pan_range_deg:.1f}° (continuous, {sweep_duration_s:.0f}s per direction)")
             log_callback(f"  Tilt Sweep Range  : ±{tilt_range_deg:.1f}° (continuous, {sweep_duration_s:.0f}s per direction)")
             log_callback("=" * 60)
@@ -190,7 +188,7 @@ class HeadCameraCalibrator(BaseCalibrator):
         # num_steps=11 lines per sweep phase) and only useful for offline
         # debugging -- route them to a debug file instead of log_callback;
         # the GUI still sees phase headers, [WARN] (marker lost), and the
-        # final [Step 1.5 Calibration Results] block below.
+        # final [Step 2 Calibration Results] block below.
         try:
             from core.storage import CONFIG_PATHS
             debug_txt_dir = CONFIG_PATHS["txt_dir"]
@@ -265,8 +263,7 @@ class HeadCameraCalibrator(BaseCalibrator):
         if log_callback:
             log_callback(f"[INFO] Stationary markers detected at center: {', '.join(found_sides) if found_sides else 'None'}")
 
-        require_both = arm_side not in ("right", "left")
-        required_sides = ["right", "left"] if require_both else [arm_side]
+        required_sides = ["right", "left"]
         # Every prompt uses one, accepted or cancelled: a cancelled prompt in the tilt sweep must not
         # come back in the pan sweep.
         budget = {"left": max(int(max_readjust), 0) if allow_readjust else 0}
@@ -275,7 +272,7 @@ class HeadCameraCalibrator(BaseCalibrator):
 
         def restart_after_readjust():
             # The arms moved: every sweep taken before the readjustment is inconsistent now.
-            return self.perform_head_sweep(arm_side, pan_range_deg, tilt_range_deg, num_steps, step_delay,
+            return self.perform_head_sweep(pan_range_deg, tilt_range_deg, num_steps, step_delay,
                                            log_callback, status_callback, stop_event, save_debug,
                                            allow_readjust=budget["left"] > 0, sweep_duration_s=sweep_duration_s,
                                            max_readjust=budget["left"], at_ready_pose=True)
@@ -310,9 +307,8 @@ class HeadCameraCalibrator(BaseCalibrator):
             reason = f"{' and '.join(not_visible).capitalize()} marker not visible at the head centre"
             if request_readjustment(reason, not_visible[0]):
                 return restart_after_readjust()
-            raise RuntimeError(f"{reason}. Head-camera calibration needs "
-                               f"{'both arm markers' if require_both else 'the ' + arm_side + ' marker'} "
-                               f"in view; readjust the arms so they are visible and run Step 1.5 again.")
+            raise RuntimeError(f"{reason}. Head-camera calibration needs both arm markers "
+                               f"in view; readjust the arms so they are visible and run Step 2 again.")
 
         # Both stationary markers are tracked: two markers break the head-pan <-> marker-position
         # degeneracy of a single marker and decouple tilt from the camera position.
@@ -465,7 +461,7 @@ class HeadCameraCalibrator(BaseCalibrator):
                 detail = ", ".join(f"{s} {totals[s]} pts" for s in missing_markers)
                 raise RuntimeError(f"{' and '.join(missing_markers).capitalize()} marker lost during the head "
                                    f"sweeps ({detail}). Head-camera calibration needs both arm markers; "
-                                   f"readjust the arms and run Step 1.5 again.")
+                                   f"readjust the arms and run Step 2 again.")
 
         # ----------------------------------------------------
         # Phase A: Head Tilt Sweep (Pan = 0, Tilt: -range to +range)
@@ -507,35 +503,13 @@ class HeadCameraCalibrator(BaseCalibrator):
             marker_priors=marker_priors, log_callback=log_callback, position_range_m=position_range_m
         )
 
-    # Step 1.5 estimation bounds
+    # Step 2 estimation bounds
     CAMERA_POS_BOUND_M = 0.025
     MARKER_POS_BOUND_M = 0.02
+    OPTICAL_AXIS_BOUND_DEG = 5.0
+    HEAD_OFFSET_BOUND_DEG = 20.0
     LATENCY_BOUNDS_S = (-0.05, 0.25)
     DIRECTION_TILT_WARN_DEG = 0.1
-
-    def _compute_head_camera_solution(
-        self,
-        pts_tilt_cam,
-        pts_pan_cam,
-        captured_tilt_angles,
-        captured_pan_angles,
-        nominal_mount_to_cam,
-        R_nom,
-        obs_r_0=None,
-        obs_l_0=None,
-        active_side="right",
-        P_marker_t5_nom=None,
-        log_callback=None
-    ):
-        """Single-marker, untimed sweep points (legacy input form) -> _solve_head_camera."""
-        def phase(joint_pos, name, pts, angles):
-            return {"joint": joint_pos, "name": name, "enc_t": None, "enc_deg": None, "missing": 0,
-                    "samples": [{"t": None, "side": active_side, "deg": float(a), "p": np.asarray(p, dtype=float)}
-                                for p, a in zip(pts, angles)]}
-        priors = {active_side: P_marker_t5_nom} if P_marker_t5_nom is not None else {}
-        return self._solve_head_camera(
-            [phase(1, "Tilt", pts_tilt_cam, captured_tilt_angles), phase(0, "Pan", pts_pan_cam, captured_pan_angles)],
-            nominal_mount_to_cam, R_nom, marker_priors=priors, log_callback=log_callback)
 
     def _solve_head_camera(self, phases, nominal_mount_to_cam, R_nom, marker_priors=None, log_callback=None,
                            position_range_m=None):
@@ -688,11 +662,12 @@ class HeadCameraCalibrator(BaseCalibrator):
         def run_solve(subset, fixed_latency=None, x_start=None):
             meas = meas_arr[subset]
             x0 = np.zeros(n_core + 3 * len(sides))
-            lo = [-np.deg2rad(5.0), -np.deg2rad(20.0), -np.deg2rad(20.0)] + [-self.CAMERA_POS_BOUND_M] * 3
-            hi = [np.deg2rad(5.0), np.deg2rad(20.0), np.deg2rad(20.0)] + [self.CAMERA_POS_BOUND_M] * 3
+            angle_bounds = np.deg2rad([self.OPTICAL_AXIS_BOUND_DEG, self.HEAD_OFFSET_BOUND_DEG, self.HEAD_OFFSET_BOUND_DEG])
+            lo = list(-angle_bounds) + [-self.CAMERA_POS_BOUND_M] * 3
+            hi = list(angle_bounds) + [self.CAMERA_POS_BOUND_M] * 3
             if position_range_m is not None:
                 # The optical-axis rotation stays free (it was held at the design 2026-10-08..16): a robot whose
-                # camera sat -0.65 deg about it pushed the leftover into both J1 (-1.1 deg) in Step 2.
+                # camera sat -0.65 deg about it pushed the leftover into both J1 (-1.1 deg) in Step 3.
                 for axis, (range_low, range_high) in enumerate(position_range_m):
                     lo[3 + axis], hi[3 + axis] = range_low - 1e-9, range_high + 1e-9
             if timed:
@@ -781,6 +756,10 @@ class HeadCameraCalibrator(BaseCalibrator):
             "cam_rot_diff_deg": {"roll": round(diff_roll, 4), "pitch": round(diff_pitch, 4), "yaw": round(diff_yaw, 4)},
             "camera_position_delta_mm": [round(float(v) * 1000.0, 3) for v in dpos_sol],
             "head_offsets_deg": {"pan": round(head_pan_offset_deg, 4), "tilt": round(head_tilt_offset_deg, 4)},
+            # An angle that ends on its search bound was stopped by the bound, not found (2026-12-01).
+            "angles_at_bound": [name for name, value, bound in (
+                ("optical axis", ez_sol, self.OPTICAL_AXIS_BOUND_DEG), ("tilt", dtilt_sol, self.HEAD_OFFSET_BOUND_DEG),
+                ("pan", dpan_sol, self.HEAD_OFFSET_BOUND_DEG)) if abs(np.degrees(value)) >= bound - 1e-3],
             "latency_ms": round(float(latency_sol) * 1000.0, 2) if timed else None,
             "markers_used": sides,
             "marker_positions_t5_mm": {side: [round(float(v) * 1000.0, 2) for v in pw_sol.get(side, [])] for side in sides},
@@ -803,11 +782,11 @@ class HeadCameraCalibrator(BaseCalibrator):
             results["camera_at_range_end"] = mount_range_ends(dpos_sol, position_range_m)
 
         self.calibrated_results = results if decoupled_success else None
-        self._record_step1_5_result(results, tilt_angles, pan_angles, log_callback)
+        self._record_step2_result(results, tilt_angles, pan_angles, log_callback)
 
         if log_callback:
             log_callback("\n" + "=" * 60)
-            log_callback(" [Step 1.5 Calibration Results]")
+            log_callback(" [Step 2 Calibration Results]")
             log_callback("=" * 60)
             log_callback(f" Markers used: {', '.join(sides)} | samples: tilt {len(tilt_angles)}, pan {len(pan_angles)}")
             log_callback(f" Camera Mount Extrinsics (Euler ZYX; only the optical-axis rotation is estimated):")
@@ -841,8 +820,8 @@ class HeadCameraCalibrator(BaseCalibrator):
         return results
 
     @staticmethod
-    def _record_step1_5_result(results, captured_tilt_angles, captured_pan_angles, log_callback=None):
-        """Persist every Step 1.5 solve: latest result as JSON + one appended history entry."""
+    def _record_step2_result(results, captured_tilt_angles, captured_pan_angles, log_callback=None):
+        """Persist every Step 2 solve: latest result as JSON + one appended history entry."""
         try:
             import json
             import datetime
@@ -861,7 +840,7 @@ class HeadCameraCalibrator(BaseCalibrator):
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
         except Exception as e:
             if log_callback:
-                log_callback(f"[WARN] Failed to record Step 1.5 result file: {e}")
+                log_callback(f"[WARN] Failed to record Step 2 result file: {e}")
 
     def apply_calibration_results(self, results=None, log_callback=None):
         """
@@ -910,7 +889,7 @@ class HeadCameraCalibrator(BaseCalibrator):
                 changes[("joint_offset", "head", "pan")] = head_offsets.get("pan", 0.0)
                 changes[("joint_offset", "head", "tilt")] = head_offsets.get("tilt", 0.0)
                 # Was a whole-file yaml.dump with sort_keys defaulting to True, which reordered
-                # every key in setting.yaml on each Step 1.5 apply.
+                # every key in setting.yaml on each Step 2 apply.
                 ConfigStorage.update_values(setting_path, changes)
 
                 if log_callback:

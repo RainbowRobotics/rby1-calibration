@@ -3,7 +3,8 @@ from core.storage import CONFIG_PATHS
 
 
 def run_marker(core, context, arm_side="right", use_head_tracking=False,
-               tolerance=0.5, save_debug=False):
+               tolerance=0.5, save_debug=False, accept=True):
+    """accept=False (performance check) leaves the brackets and J5/J6 offsets as they were."""
     c = core.marker_calibrator
     context.check_cancelled()
     if not c.perform_move_to_ready_pose(arm_side, mode="marker", log_callback=core.log_msg):
@@ -43,11 +44,12 @@ def run_marker(core, context, arm_side="right", use_head_tracking=False,
     if c.generate_marker_plot(sweeps[5], sweeps[6], sweeps[4], result, arm_side, c.is_v13(), path):
         result["plot_path_combined"] = path
     context.check_cancelled()
-    core.accept_marker_result(arm_side, result)
-    # Bracket-only runs calibrate one arm at a time; symmetrize once the second arm lands.
-    symmetry = core.apply_bracket_symmetry(core.log_msg)
-    if symmetry is not None:
-        result["bracket_symmetry"] = symmetry
-        context.checkpoint("bracket_symmetry", symmetry)
+    if accept:
+        core.accept_marker_result(arm_side, result)
+        # Bracket-only runs calibrate one arm at a time; symmetrize once the second arm lands.
+        symmetry = core.apply_bracket_symmetry(core.log_msg)
+        if symmetry is not None:
+            result["bracket_symmetry"] = symmetry
+            context.checkpoint("bracket_symmetry", symmetry)
     context.complete("marker", result)
     return result

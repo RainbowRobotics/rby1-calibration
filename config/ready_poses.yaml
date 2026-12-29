@@ -23,23 +23,46 @@ v1.2:
   # Wizard gripper-change pose (2026-11-12, user): tool flange facing up so the gripper comes off easily. J3+J5 = -180
   # turns the flange up (FK on the model M v1.2 URDF, arm chains as on model A); J5 -70 stays clear of its -90 limit,
   # J1 10 deg out keeps the hands off the body (flange 10 deg from vertical).
+  # Wizard auto exposure (user, 2026-11-25): the right wrist_pitch pose with J6 turned this far (deg) tilts the marker
+  # towards the ceiling lights, the end of the Step 1 J6 sweep (+-22.5). At this pose J5 only spins the marker in its
+  # plane, so the J5 +-15 checks never changed the glare angle. Model M v1.2, nominal camera: face up 17 deg, 25 deg from
+  # facing the camera. v1.3 has none: there J6 spins the marker in its plane and J5 +15 already tilts it up.
+  auto_exposure_ceiling_j6_deg: -22.5
   gripper_change:
     right_arm: [0.0, -10.0, 0.0, -110.0, 0.0, -70.0, 0.0]
     left_arm: [0.0, 10.0, 0.0, -110.0, 0.0, -70.0, 0.0]
   check_calib:
     right_arm: [-24.670293247716117,-39.97309779281507, 11.245521098854034, -107.94826174466372, -123.90104309118438, 62.20615349398536, 58.400917359415544]
     left_arm: [-24.673371649425416, 39.977181699521026, -11.2449384541747, -107.94870000866068, 123.90090751555407, 62.20615370729742, -58.400917505707554]
-  # Step 2 wrist-diversity poses (head robots, setting.yaml step2.wrist_diversity_poses): deltas in deg from the
-  # Step 2 baseline -- right/left [J4, J5, J6], head [pan, tilt]; J0-J3 stay at the baseline. Chosen offline on
+  # The check pose with the hands brought in (wizard 'Bring Together', held): check_calib puts both ee at
+  # link_torso_5 x 350, y +-150, z 0 mm; this keeps x, z and the orientation with y +-100 mm. Solved on the
+  # model M v1.2 simulator (scratch/check_gather_pose_sim.py, 2026-11-24): orientation change 0.005 deg.
+  # gap_change_mm: how much closer the hands get; the press time is it at 10 mm/s (home_offset.CHECK_GAP_SPEED_MM_S).
+  check_calib_gather:
+    right_arm: [-28.7608, -36.0076, 17.6918, -109.1932, -117.6528, 55.7002, 54.7571]
+    left_arm: [-28.7726, 36.0173, -17.692, -109.1955, 117.6485, 55.6984, -54.7536]
+    gap_change_mm: 100
+  # Post-Step 3 check at check_calib (sequences/verify.py): head [pan, tilt] and the right J6 turn (left mirrored)
+  # that make the head camera see both markers there. A detected marker's -z faces the camera; the -42 deg first
+  # used here turned the markers away and the real run saw neither (2026-11-24 16:51). Facing them needs +136 deg,
+  # past the J6 limit (+-155); -180 is the best within it. Model M v1.2, nominal camera: markers 49 deg from
+  # facing the camera (Step 3 poses <= 37), >= 60 px inside the image, about 300 mm away. User chose this, 2026-11-24.
+  # Removed 2026-11-25: extra views (head 46, facing at head 35) always gave the same gap as this one, and check-region
+  # poses added to Step 3 made the real hands 0.7 mm worse (do not retry; harness trap).
+  check_calib_view:
+    head_deg: [0.0, 58.0]
+    j6_turn_deg: -180.0
+  # Step 3 wrist-diversity poses (head robots, setting.yaml step3.wrist_diversity_poses): deltas in deg from the
+  # Step 3 baseline -- right/left [J4, J5, J6], head [pan, tilt]; J0-J3 stay at the baseline. Chosen offline on
   # 2026-09-30 from the 09-29 15:13 D405 run within J4 +-25 / J5 +-20 / J6 +-30 deg (both markers in view with
   # 60 px margin, marker tilt to the camera <= 30 deg, range <= 330 mm, markers >= 11 cm apart; in the URDF
   # capsule collision model no pose comes closer to the torso/head or between the hands than the 64 base poses
-  # did on the robot; re-checked on the 12:23 and 14:32 baselines). Offline estimate: weakest Step 2 direction
+  # did on the robot; re-checked on the 12:23 and 14:32 baselines). Offline estimate: weakest Step 3 direction
   # 2.4 -> 4.8, a 1 deg Step 1 J6 error reaches the check pose about 30 % less. The base plan is unchanged.
   # 2026-10-27: scaled to 60 % for one real run (16:01) and put back. At full range (14:42) the wrist poses moved
   # head pan -0.44 -> -0.62 deg and the check pose looked right; at 60 % they left it at -0.39 -> -0.41 and the
   # right hand sat about 3 mm behind again. Full-range wrist residuals were about 3x the base poses'.
-  step2_wrist_diversity:
+  step3_wrist_diversity:
     - {right: [7.0, 3.3, 27.7], left: [-12.8, -13.8, 23.9], head: [-7.5, 12.5]}
     - {right: [24.5, -17.2, -8.0], left: [14.8, 6.4, -26.0], head: [5.0, 2.5]}
     - {right: [16.6, -16.9, -4.2], left: [-7.3, 15.7, -20.8], head: [-7.5, 0.0]}
@@ -87,3 +110,10 @@ v1.3:
   check_calib:
     right_arm: [-17.82228884572811, -27.04549236723799, 12.864900847863778, -117.00109658957737, -36.77069303997991, 33.009714276936286, 56.151562426380856]
     left_arm: [-17.82482498256172, 27.048507754986268, -12.86455848252023, -117.00150295840393, 36.770642199399795, 33.00941636873258, -56.151542365905975]
+  # Hands brought in like v1.2 (user, 2026-12-12 "1.2랑 똑같이"): check_calib has the ee at t5 (350, +-70, 0) mm and the
+  # marker centres at y +-70; this keeps x, z and the orientation with them at +-52, as v1.2's gather (marker plates 14 mm
+  # apart, nominal; +-45 touches). Offline IK on rby1_sdk 0.10.1 model_v1.3.urdf, 2026-12-12; not run on a v1.3 sim.
+  check_calib_gather:
+    right_arm: [-19.1708, -25.2357, 14.9955, -116.5816, -35.7003, 33.4066, 54.1346]
+    left_arm: [-19.1738, 25.2382, -14.9958, -116.5819, 35.7, 33.4066, -54.134]
+    gap_change_mm: 36

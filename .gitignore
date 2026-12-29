@@ -1,5 +1,6 @@
 .venv/
 .venv_py311_backup/
+.venv_old_*/
 *.zip
 *.npz
 *.json

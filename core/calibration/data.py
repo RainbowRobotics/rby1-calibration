@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import numpy as np
 
-from core.storage import CONFIG_PATHS
+from core.storage import CONFIG_PATHS, OldVersionError, check_ready_poses_version, check_setting_version
 
 
 np.set_printoptions(suppress=True, precision=6)
@@ -19,14 +19,17 @@ np.set_printoptions(suppress=True, precision=6)
 SETTING_PATH = Path(CONFIG_PATHS["setting_yaml"])
 DEFAULT_LAMBDA_CAM_POS = 1.0
 DEFAULT_LAMBDA_CAM_ROT = 1.0
-# Used only when setting.yaml predates the step2.min_marker_x_gap_m key (an installed copy
+# Used only when setting.yaml predates the step3.min_marker_x_gap_m key (an installed copy
 # is never overwritten by a newer bundle); the caller logs that the default was used.
 DEFAULT_MIN_MARKER_X_GAP_M = 0.11
 # Same fallback rule for exposure_check.max_marker_jitter_rms_mm (wizard exposure slide).
 DEFAULT_MAX_MARKER_JITTER_MM = 0.2
-# Same fallback rule for step2.min_rot_noise_deg: the floor on Step 2's estimated marker-orientation
+# Same fallback rule for step3.min_rot_noise_deg: the floor on Step 3's estimated marker-orientation
 # noise (2026-09-29). Without it the orientation weight grew as J4 absorbed an orientation bias.
-DEFAULT_STEP2_MIN_ROT_NOISE_DEG = 0.3
+DEFAULT_STEP3_MIN_ROT_NOISE_DEG = 0.3
+# Same fallback rule for intrinsics.guide_size_ratio_min / _max: the board's size against the guide box an
+# intrinsics capture accepts (user, 2026-12-02: +-20 %).
+DEFAULT_INTRINSICS_GUIDE_SIZE_RATIO = (0.8, 1.2)
 
 ARM_SIDES = ("right", "left")
 D2R = np.pi / 180.0
@@ -42,8 +45,8 @@ D2R = np.pi / 180.0
 
 def validate_dataset(q_arm, q_head, T_meas, optimize_head, active_arms):
     """Validate shapes and dimensions of a calibration dataset."""
-    if not active_arms or len(set(active_arms)) != len(active_arms) or any(side not in ARM_SIDES for side in active_arms):
-        raise RuntimeError("active_arms must contain distinct right/left arm names")
+    if list(active_arms) != list(ARM_SIDES):
+        raise RuntimeError(f"Calibration datasets hold both arms {list(ARM_SIDES)}; got active_arms={list(active_arms)}")
     if len(q_arm) == 0:
         raise RuntimeError("Calibration dataset is empty")
     for name, values in (("q_arm", q_arm), ("q_head", q_head), ("marker", T_meas)):
@@ -74,30 +77,11 @@ def validate_dataset(q_arm, q_head, T_meas, optimize_head, active_arms):
     if q_arm.ndim != 2:
         raise RuntimeError(f"Expected q_arm to be a 2D array, got shape {q_arm.shape}")
 
-    expected_q_arm_len = 7 * len(active_arms)
-    if q_arm.shape[1] != expected_q_arm_len:
-        raise RuntimeError(
-            f"Unsupported q_arm width {q_arm.shape[1]}. Expected {expected_q_arm_len} for arms: {active_arms}."
-        )
+    if q_arm.shape[1] != 14:
+        raise RuntimeError(f"Unsupported q_arm width {q_arm.shape[1]}. Expected 14 (both arms).")
 
-    if len(active_arms) > 1:
-        if T_meas.ndim != 4 or T_meas.shape[1:] != (len(active_arms), 4, 4):
-            raise RuntimeError(
-                f"Expected marker measurements with shape (N, {len(active_arms)}, 4, 4), got {T_meas.shape}"
-            )
-    else:
-        if T_meas.ndim != 3 or T_meas.shape[1:] != (4, 4):
-            raise RuntimeError(
-                f"Expected marker measurements with shape (N, 4, 4), got {T_meas.shape}"
-            )
-
-
-def split_arm_offsets(q_offset):
-    """Split concatenated 14-element arm offsets into (right, left)."""
-    q_offset = np.asarray(q_offset, dtype=np.float64).reshape(-1)
-    if len(q_offset) == 14:
-        return q_offset[:7], q_offset[7:]
-    return q_offset, None
+    if T_meas.ndim != 4 or T_meas.shape[1:] != (2, 4, 4):
+        raise RuntimeError(f"Expected marker measurements with shape (N, 2, 4, 4), got {T_meas.shape}")
 
 
 # ============================================================
@@ -142,79 +126,116 @@ def load_camera_nominals(version="1.2"):
 
 
 class MarkersTooCloseError(RuntimeError):
-    """The two arm markers start too close together along the camera x axis for Step 2 motion.
+    """The two arm markers start too close together along the camera x axis for Step 3 motion.
 
     `partial` is merged into the sequence result so the UI can show the measured gap."""
     def __init__(self, gap_m, min_gap_m):
         super().__init__(f"Markers too close: camera x gap {gap_m * 100:.1f} cm is below "
-                         f"{min_gap_m * 100:.1f} cm. Widen the arms before Step 2 motion.")
+                         f"{min_gap_m * 100:.1f} cm. Widen the arms before Step 3 motion.")
         self.gap_m, self.min_gap_m = float(gap_m), float(min_gap_m)
         self.partial = {"marker_x_gap": {"gap_m": self.gap_m, "min_gap_m": self.min_gap_m,
                                          "blocked": True}}
 
 
+def stage3_settings(config, path=SETTING_PATH):
+    """setting.yaml step3 section; a file in an old format is refused (storage.check_setting_version)."""
+    check_setting_version(config, path)
+    return config.get("step3") or {}
+
+
+def old_version_problems(setting_path=SETTING_PATH, ready_poses_path=None):
+    """Messages for config files written by an older app version, for the startup check; [] when current."""
+    ready_poses_path = READY_POSES_PATH if ready_poses_path is None else ready_poses_path
+    problems = []
+    for path, check in ((setting_path, check_setting_version), (ready_poses_path, check_ready_poses_version)):
+        try:
+            check(ConfigStorage.load(path) if os.path.exists(path) else {}, path)
+        except OldVersionError as error:
+            problems.append(str(error))
+    return problems
+
+
 def load_min_marker_x_gap_m(path=SETTING_PATH):
-    """Minimum camera-x gap between the markers before Step 2 motion, and whether the value
+    """Minimum camera-x gap between the markers before Step 3 motion, and whether the value
     came from setting.yaml (False = DEFAULT_MIN_MARKER_X_GAP_M, the key is missing)."""
     config = ConfigStorage.load(path) if os.path.exists(path) else {}
-    value = (config.get("step2") or {}).get("min_marker_x_gap_m")
+    value = stage3_settings(config, path).get("min_marker_x_gap_m")
     if value is None:
         return DEFAULT_MIN_MARKER_X_GAP_M, False
     value = float(value)
     if not np.isfinite(value) or value <= 0:
-        raise ValueError(f"step2.min_marker_x_gap_m in {path} must be a positive distance in meters, got {value}")
+        raise ValueError(f"step3.min_marker_x_gap_m in {path} must be a positive distance in meters, got {value}")
     return value, True
 
 
-def load_step2_plan_options(path=SETTING_PATH):
-    """Step 2 collection options from setting.yaml step2 (user, 2026-10-27, to shorten Step 2):
+def load_step3_plan_options(path=SETTING_PATH):
+    """Step 3 collection options from setting.yaml step3 (user, 2026-10-27, to shorten Step 3):
     skip_half_steps (default False) drops the half-size steps of the base plan (head 64 -> 44 poses,
     headless 54 -> 36); offline on two head and two headless real runs the check-pose hands moved
     0.25-0.33 / <= 0.24 mm. sample_time_s (default 1.0) is how long each pose's marker capture averages;
     0.5 s was tried on 2026-10-27 18:32 and raised the base-pose position residual 0.39 -> 0.66 mm."""
     config = ConfigStorage.load(path) if os.path.exists(path) else {}
-    step2 = config.get("step2") or {}
-    skip = bool(step2.get("skip_half_steps", False))
-    sample_time = float(step2.get("sample_time_s", 1.0))
+    step3 = stage3_settings(config, path)
+    skip = bool(step3.get("skip_half_steps", False))
+    sample_time = float(step3.get("sample_time_s", 1.0))
     if not np.isfinite(sample_time) or sample_time <= 0:
-        raise ValueError(f"step2.sample_time_s in {path} must be a positive time in seconds, got {sample_time}")
+        raise ValueError(f"step3.sample_time_s in {path} must be a positive time in seconds, got {sample_time}")
     return {"skip_half_steps": skip, "sample_time_s": sample_time}
 
 
 READY_POSES_PATH = Path(CONFIG_PATHS["ready_poses_yaml"])
 
 
-def load_step2_wrist_diversity(robot_version, setting_path=SETTING_PATH, ready_poses_path=READY_POSES_PATH):
-    """Extra Step 2 poses that turn the wrists (J4/J5/J6) well beyond the base plan, for head robots.
+def load_step3_wrist_diversity(robot_version, setting_path=SETTING_PATH, ready_poses_path=READY_POSES_PATH):
+    """Extra Step 3 poses that turn the wrists (J4/J5/J6) well beyond the base plan, for head robots.
 
     2026-09-30: the base plan moves each joint only a few degrees, so some J2/J4/J6 offset
-    combinations are nearly invisible to Step 2 yet move the hands 1-2 mm per degree at the check
-    pose. The fixed list in ready_poses.yaml (<version>.step2_wrist_diversity) was chosen offline:
-    J0-J3 stay at the Step 2 baseline, both markers stay in view on three recorded baselines.
+    combinations are nearly invisible to Step 3 yet move the hands 1-2 mm per degree at the check
+    pose. The fixed list in ready_poses.yaml (<version>.step3_wrist_diversity) was chosen offline:
+    J0-J3 stay at the Step 3 baseline, both markers stay in view on three recorded baselines.
     Returns (steps, enabled): steps is a list of {"right": [dJ4, dJ5, dJ6], "left": [...],
     "head": [dpan, dtilt]} in degrees, empty when switched off (setting.yaml
-    step2.wrist_diversity_poses) or when the version has no list.
+    step3.wrist_diversity_poses) or when the version has no list.
     """
     setting = ConfigStorage.load(setting_path) if os.path.exists(setting_path) else {}
-    enabled = bool((setting.get("step2") or {}).get("wrist_diversity_poses", False))
+    enabled = bool(stage3_settings(setting, setting_path).get("wrist_diversity_poses", False))
     if not enabled:
         return [], False
     poses = ConfigStorage.load(ready_poses_path) if os.path.exists(ready_poses_path) else {}
+    check_ready_poses_version(poses, ready_poses_path)
     ver = str(robot_version).lstrip("v")
-    entries = (poses.get(f"v{ver}") or poses.get(ver) or {}).get("step2_wrist_diversity") or []
+    block = poses.get(f"v{ver}") or poses.get(ver) or {}
+    entries = block.get("step3_wrist_diversity") or []
     steps = []
     for i, entry in enumerate(entries):
         try:
             step = {key: [float(v) for v in entry[key]] for key in ("right", "left", "head")}
         except (KeyError, TypeError, ValueError) as error:
-            raise ValueError(f"{ready_poses_path} v{ver}.step2_wrist_diversity[{i}] must have right/left "
+            raise ValueError(f"{ready_poses_path} v{ver}.step3_wrist_diversity[{i}] must have right/left "
                              f"[dJ4, dJ5, dJ6] and head [dpan, dtilt] in degrees: {error}") from error
         if len(step["right"]) != 3 or len(step["left"]) != 3 or len(step["head"]) != 2 \
                 or not np.all(np.isfinite(step["right"] + step["left"] + step["head"])):
-            raise ValueError(f"{ready_poses_path} v{ver}.step2_wrist_diversity[{i}] must have right/left "
+            raise ValueError(f"{ready_poses_path} v{ver}.step3_wrist_diversity[{i}] must have right/left "
                              f"[dJ4, dJ5, dJ6] and head [dpan, dtilt] in degrees, got {entry}")
         steps.append(step)
     return steps, True
+
+
+def load_auto_exposure_ceiling_j6_deg(robot_version, ready_poses_path=READY_POSES_PATH):
+    """J6 turn (deg) of the auto exposure's ceiling-facing pose (ready_poses.yaml <version>.auto_exposure_ceiling_j6_deg),
+    or None when the version has none. A value that is not a finite number is an error."""
+    poses = ConfigStorage.load(ready_poses_path) if os.path.exists(ready_poses_path) else {}
+    ver = str(robot_version).lstrip("v")
+    value = (poses.get(f"v{ver}") or {}).get("auto_exposure_ceiling_j6_deg")
+    if value is None:
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{ready_poses_path} v{ver}.auto_exposure_ceiling_j6_deg must be degrees, got {value!r}") from error
+    if not np.isfinite(value):
+        raise ValueError(f"{ready_poses_path} v{ver}.auto_exposure_ceiling_j6_deg must be finite, got {value}")
+    return value
 
 
 def load_gripper_change_pose(robot_version, ready_poses_path=READY_POSES_PATH):
@@ -242,7 +263,7 @@ def load_camera_mount_constraint(setting_path=None, camera_info_path=None):
     67 mm) and both J0 followed the camera's fore-aft position by 0.33 deg per mm.
     Returns {"model", "mount_to_cam": [x, y, z (m), roll, pitch, yaw (deg)], "position_range_m":
     (3, 2) array of [low, high] per link_head_2 axis}. With a constraint the camera angles are held
-    at mount_to_cam and Step 2 solves J6 itself instead of taking Step 1's value.
+    at mount_to_cam and Step 3 solves J6 itself instead of taking Step 1's value.
     """
     setting_path = Path(setting_path or CONFIG_PATHS["setting_yaml"])
     camera_info_path = Path(camera_info_path or CONFIG_PATHS["camera_info"])
@@ -272,9 +293,9 @@ def format_mount_constraint(constraint, j6_solved=True, j5_solved=False):
     mount = constraint["mount_to_cam"]
     spans = ", ".join(f"{axis} {mount[i] * 1000:.1f} mm [{low * 1000:+.1f}, {high * 1000:+.1f}]"
                       for i, (axis, (low, high)) in enumerate(zip("xyz", constraint["position_range_m"])))
-    joints = "J6 is solved in Step 2" if j6_solved else "J6 held at its Step 1 value"
+    joints = "J6 is solved in Step 3" if j6_solved else "J6 held at its Step 1 value"
     if j5_solved:
-        joints = "J5 is solved in Step 2, " + joints
+        joints = "J5 is solved in Step 3, " + joints
     return f"position {spans}; camera angles fixed; {joints}"
 
 
@@ -333,35 +354,74 @@ def load_max_marker_jitter_mm(path=SETTING_PATH):
     return value, True
 
 
-def load_step2_min_rot_noise_deg(path=SETTING_PATH):
-    """Floor (deg) on the marker-orientation noise Step 2 estimates from its residuals, and whether
-    it came from setting.yaml (False = DEFAULT_STEP2_MIN_ROT_NOISE_DEG, the key is missing).
+def load_intrinsics_guide_size_ratio(path=SETTING_PATH):
+    """((min, max) board size / guide box size, from setting.yaml?). False = DEFAULT_INTRINSICS_GUIDE_SIZE_RATIO."""
+    config = ConfigStorage.load(path) if os.path.exists(path) else {}
+    section = config.get("intrinsics") or {}
+    low, high = section.get("guide_size_ratio_min"), section.get("guide_size_ratio_max")
+    if low is None and high is None:
+        return DEFAULT_INTRINSICS_GUIDE_SIZE_RATIO, False
+    if low is None or high is None:
+        raise ValueError(f"intrinsics.guide_size_ratio_min and _max in {path} must be set together")
+    low, high = float(low), float(high)
+    if not (np.isfinite(low) and np.isfinite(high) and 0 < low < 1 < high):
+        raise ValueError(f"intrinsics.guide_size_ratio_min/_max in {path} must satisfy 0 < min < 1 < max, got {low}, {high}")
+    return (low, high), True
 
-    Step 2 weights each residual by 1/sigma. On 2026-09-29 (D405) the orientation residual fell to
+
+def polygon_area(points):
+    pts = np.asarray(points, dtype=float).reshape(-1, 2)
+    x, y = pts[:, 0], pts[:, 1]
+    return 0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))))
+
+
+def intrinsics_board_hint(board_outline_px, guide_px, ratio_range):
+    """How the board's image size compares with the guide box: status no_board / too_far / too_close / ok.
+
+    ratio = sqrt(board area / box area), so a tilted box is compared by area rather than width."""
+    hint = {"status": "no_board", "ratio": None}
+    if board_outline_px is None:
+        return hint
+    guide_area = polygon_area(guide_px)
+    board_area = polygon_area(board_outline_px)
+    if guide_area <= 0 or board_area <= 0:
+        return hint
+    ratio = float(np.sqrt(board_area / guide_area))
+    low, high = ratio_range
+    hint["ratio"] = ratio
+    hint["status"] = "too_far" if ratio < low else "too_close" if ratio > high else "ok"
+    return hint
+
+
+def load_step3_min_rot_noise_deg(path=SETTING_PATH):
+    """Floor (deg) on the marker-orientation noise Step 3 estimates from its residuals, and whether
+    it came from setting.yaml (False = DEFAULT_STEP3_MIN_ROT_NOISE_DEG, the key is missing).
+
+    Step 3 weights each residual by 1/sigma. On 2026-09-29 (D405) the orientation residual fell to
     0.114 deg because J4 bent to absorb a marker-orientation bias, which raised the orientation
     weight further and pulled J4 by up to 1.6 deg and both J0 by 1.5-1.8 deg. The floor keeps the
     orientation weight at the level the camera's orientation measurement actually supports
     (0.2-0.36 deg drift with image position, design 5.2)."""
     config = ConfigStorage.load(path) if os.path.exists(path) else {}
-    value = (config.get("step2") or {}).get("min_rot_noise_deg")
+    value = stage3_settings(config, path).get("min_rot_noise_deg")
     if value is None:
-        return DEFAULT_STEP2_MIN_ROT_NOISE_DEG, False
+        return DEFAULT_STEP3_MIN_ROT_NOISE_DEG, False
     value = float(value)
     if not np.isfinite(value) or value <= 0:
-        raise ValueError(f"step2.min_rot_noise_deg in {path} must be a positive angle in degrees, got {value}")
+        raise ValueError(f"step3.min_rot_noise_deg in {path} must be a positive angle in degrees, got {value}")
     return value, True
 
 
-def load_step2_head_tilt_anchor_weight(path=SETTING_PATH):
-    """step2.head_tilt_anchor_weight, or None when missing (the optimizer then keeps HEAD_ANCHOR_WEIGHT_TILT, 2e6).
+def load_step3_head_tilt_anchor_weight(path=SETTING_PATH):
+    """step3.head_tilt_anchor_weight, or None when missing (the optimizer then keeps HEAD_ANCHOR_WEIGHT_TILT, 2e6).
     2026-11-13 (user): 2e5, because at 2e6 a biased head tilt from the head sweeps dragged both J0 along."""
     config = ConfigStorage.load(path) if os.path.exists(path) else {}
-    value = (config.get("step2") or {}).get("head_tilt_anchor_weight")
+    value = stage3_settings(config, path).get("head_tilt_anchor_weight")
     if value is None:
         return None
     value = float(value)
     if not np.isfinite(value) or value < 0:
-        raise ValueError(f"step2.head_tilt_anchor_weight in {path} must be a weight of 0 or more, got {value}")
+        raise ValueError(f"step3.head_tilt_anchor_weight in {path} must be a weight of 0 or more, got {value}")
     return value
 
 
@@ -396,6 +456,9 @@ def marker_monitor_summary(history, max_jitter_mm=None):
 AUTO_EXPOSURE_CANDIDATES_US = (1500, 2500, 4000, 6000, 8500, 12000, 16000)
 AUTO_EXPOSURE_MIN_RATE = 0.95          # held still: share of samples with the marker detected
 AUTO_EXPOSURE_MIN_TURNED_RATE = 0.90   # wrist turned towards / away from the camera
+# Jitter gaps this small are noise (2026-11-24: 6000-16000 us all 0.02-0.05 mm and the brightest won); within it
+# the darker exposure is taken (user, 2026-11-24).
+AUTO_EXPOSURE_JITTER_TIE_MM = 0.02
 
 
 def choose_auto_exposure(trials, max_jitter_mm):
@@ -403,8 +466,8 @@ def choose_auto_exposure(trials, max_jitter_mm):
 
     trials: [{"exposure", "rate", "jitter_mm", "turned": [{"rate", "jitter_mm"}, ...]}], jitter = RMS
     marker position jitter (mm, None without two detections). A trial qualifies when it was also measured
-    turned and every measurement meets the rate and max_jitter_mm. Among those the steadiest wins (largest
-    RMS jitter over its measurements), a darker exposure on a tie (less glare and motion blur)."""
+    turned and every measurement meets the rate and max_jitter_mm. Among those whose worst RMS jitter is within
+    AUTO_EXPOSURE_JITTER_TIE_MM of the steadiest, the darkest wins (less glare and motion blur)."""
     def ok(m, min_rate):
         return m["rate"] >= min_rate and m["jitter_mm"] is not None and m["jitter_mm"] <= max_jitter_mm
     qualified = [t for t in trials if t.get("turned") and ok(t, AUTO_EXPOSURE_MIN_RATE)
@@ -412,31 +475,9 @@ def choose_auto_exposure(trials, max_jitter_mm):
     if not qualified:
         return None
     worst = lambda t: max([t["jitter_mm"]] + [m["jitter_mm"] for m in t["turned"]])  # noqa: E731
-    return min(qualified, key=lambda t: (round(worst(t), 3), t["exposure"]))
-
-
-def get_arm_config(model, arm, version="1.2"):
-    """Get single-arm configuration dictionary."""
-    camera_nominals = load_camera_nominals(version=version)
-    base_config = {
-        "mount_to_cam_nom": camera_nominals["mount_to_cam_nom"],
-        "head_base_to_cam_nom": camera_nominals["head_base_to_cam_nom"],
-        "camera_mount_link": camera_nominals["camera_mount_link"],
-    }
-
-    if arm == "right":
-        base_config.update({
-            "arm_idx": model.right_arm_idx[:7],
-            "ee_link": "ee_right",
-            "ee_to_marker_nom": camera_nominals["ee_to_marker_right"],
-        })
-    else:
-        base_config.update({
-            "arm_idx": model.left_arm_idx[:7],
-            "ee_link": "ee_left",
-            "ee_to_marker_nom": camera_nominals["ee_to_marker_left"],
-        })
-    return base_config
+    steadiest = min(worst(t) for t in qualified)
+    return min((t for t in qualified if worst(t) <= steadiest + AUTO_EXPOSURE_JITTER_TIE_MM + 1e-9),
+               key=lambda t: t["exposure"])
 
 
 def get_both_arm_config(model, version="1.2"):

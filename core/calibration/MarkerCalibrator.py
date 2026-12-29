@@ -4,7 +4,6 @@ import time
 import logging
 import os
 import numpy as np
-import rby1_sdk as rby
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation as R_scipy
 from .CalibratorBase import BaseCalibrator
@@ -17,94 +16,6 @@ class MarkerCalibrator(BaseCalibrator):
         sin_t = np.sin(theta_rad)
         return vector * cos_t + np.cross(axis, vector) * sin_t + axis * np.dot(axis, vector) * (1 - cos_t)
 
-    def perform_move_to_center(self, arm_side, log_callback=None, stop_event=None, target_dist=300.0, max_attempts=3):
-        if not self.marker_st:
-            if log_callback: log_callback("[ERROR] Camera system not initialized.")
-            return False
-        if not self.robot:
-            if log_callback: log_callback("[ERROR] Robot not connected.")
-            return False
-
-        if log_callback: log_callback(f"[INFO] Moving {arm_side} arm to camera center (target: {target_dist}mm, max_attempts: {max_attempts})...")
-        
-        # Get rotation only from mount_to_cam
-        mount_to_cam = self.camera_config.get("mount_to_cam", [0.047, 0.009, 0.057, -90.0, 0.0, -90.0])
-        R_cam_to_rob = R_scipy.from_euler('ZYX', [mount_to_cam[5], mount_to_cam[4], mount_to_cam[3]], degrees=True).as_matrix()
-        p_target_cam = np.array([0.0, 0.0, target_dist / 1000.0])
-
-        for attempt in range(max_attempts):
-            if stop_event and stop_event.is_set():
-                if log_callback: log_callback("[INFO] Move canceled by user.")
-                self.robot.cancel_control()
-                return False
-                
-            if log_callback: log_callback(f"[Attempt {attempt + 1}/{max_attempts}] Capturing marker pose...")
-            time.sleep(1.0)
-            res = self.marker_st.get_marker_transform(sampling_time=2.0, side=arm_side)
-            if not res:
-                if log_callback: log_callback("  [ERROR] Marker not visible.")
-                return False
-            
-            if isinstance(res, list):
-                T_cam_to_marker = np.array(res[0]).reshape(4, 4)
-            else:
-                T_cam_to_marker = np.array(list(res.values())[0]).reshape(4, 4)
-                
-            cam_pos = T_cam_to_marker[:3, 3]
-            cam_rot = T_cam_to_marker[:3, :3]
-            
-            pos_err_mm = np.linalg.norm(cam_pos - p_target_cam) * 1000.0
-            rot_err_mat = cam_rot.T
-            rot_err_deg = np.rad2deg(np.arccos(np.clip((np.trace(rot_err_mat) - 1) / 2, -1.0, 1.0)))
-            err_norm = np.linalg.norm([pos_err_mm, rot_err_deg])
- 
-            if log_callback:
-                log_callback(f"  Current: X={cam_pos[0]*1000:.1f}, Y={cam_pos[1]*1000:.1f}, Z={cam_pos[2]*1000:.1f} mm")
-                log_callback(f"  Error Norm: {err_norm:.2f} (Pos:{pos_err_mm:.1f}mm, Ang:{rot_err_deg:.1f}deg)")
- 
-            if err_norm <= 0.5:
-                if log_callback: log_callback(f"  [SUCCESS] Reached center aligned pose! (Norm: {err_norm:.2f})")
-                break
- 
-            if log_callback: log_callback("  Calculating joint command and moving...")
-            
-            dp_cam = p_target_cam - cam_pos
-            dR_cam = cam_rot.T  # relative rotation error to identity
-            
-            # Rotate errors to robot frame (using only rotation R_cam_to_rob)
-            dp_rob = R_cam_to_rob @ dp_cam
-            dR_rob = R_cam_to_rob @ dR_cam @ R_cam_to_rob.T
-            
-            ee_name = f"ee_{arm_side}"
-            T_rob_to_ee = self.compute_fk(self.robot, self.robot.get_dynamics(), self.robot.get_state().position, ee_name, "link_torso_5")
-            p_ee = T_rob_to_ee[:3, 3]
-            R_ee = T_rob_to_ee[:3, :3]
-            
-            T_rob_to_ee_new = np.eye(4)
-            T_rob_to_ee_new[:3, :3] = dR_rob @ R_ee
-            T_rob_to_ee_new[:3, 3] = p_ee + dp_rob
-            
-            cb = rby.CartesianCommandBuilder().set_minimum_time(3.0)
-            cb.add_target("link_torso_5", ee_name, T_rob_to_ee_new.astype(np.float32), 0.2, 0.5, 1.0)
-            cb.set_stop_orientation_tracking_error(1e-4)
-            cb.set_stop_position_tracking_error(1e-3)
-            
-            body_cmd = rby.BodyComponentBasedCommandBuilder()
-            if arm_side == "right":
-                body_cmd.set_right_arm_command(cb)
-            else:
-                body_cmd.set_left_arm_command(cb)
-                
-            rc = rby.RobotCommandBuilder().set_command(
-                rby.ComponentBasedCommandBuilder().set_body_command(body_cmd)
-            )
-            rv = self.robot.send_command(rc, 10).get()
-            if rv.finish_code != rby.RobotCommandFeedback.FinishCode.Ok:
-                if log_callback: log_callback(f"  [ERROR] Failed to move: {rv.finish_code}")
-                return False
-            time.sleep(0.5)
-        return True
-
     def adopt_taught_marker_pose(self, arm_side, log_callback=None):
         """Take the posture the operator just taught as the marker sweep posture, with J5 back at
         its ready-pose value (nominal + the J5 calibration offset, as movej applies it).
@@ -112,7 +23,7 @@ class MarkerCalibrator(BaseCalibrator):
         The bracket orientation is solved as if J5 sits at 90 deg. Hand-adjusting the arm to bring
         the marker back into view moves J5 as well, and the taught pose is replayed as raw encoder
         values: on 2026-09-21 a right-arm re-teach left J5 2.7 deg off, the measured J4-J6 axes came
-        out 86.8 deg apart, the bracket roll read 90.4 deg and Step 2 moved both J0 offsets ~0.5 deg.
+        out 86.8 deg apart, the bracket roll read 90.4 deg and Step 3 moved both J0 offsets ~0.5 deg.
         The other joints stay where the operator put them. Returns the stored pose (radians).
         """
         model = self.robot.model()
@@ -500,71 +411,6 @@ class MarkerCalibrator(BaseCalibrator):
             return avg_axis / np.linalg.norm(avg_axis)
         return np.array(ideal_axis, dtype=float) / np.linalg.norm(ideal_axis)
 
-    def compute_wrist_joints_from_3axis_sweeps(self, marker_data_4, marker_data_5, marker_data_6, arm_side, calib_pitch_deg=None, calib_roll_deg=None):
-        """
-        Phase 1: Calculates Joint 5 (Pitch) and Joint 6 (Roll) offsets from 3-axis sweep normals,
-        and evaluates mutual orthogonality (residual deviation from 90.0 deg).
-        """
-        ver_key = "1.3" if self.is_v13() else "1.2"
-        nominal_vec = self.NOMINAL_BRACKET_TEMPLATES[ver_key][arm_side]
-        nominal_rpy = nominal_vec[3:6]
-        R_ee_m_ideal = R_scipy.from_euler('ZYX', [nominal_rpy[2], nominal_rpy[1], nominal_rpy[0]], degrees=True).as_matrix()
-
-        x_ee_m_ideal = R_ee_m_ideal.T @ np.array([1.0, 0.0, 0.0])
-        y_ee_m_ideal = R_ee_m_ideal.T @ np.array([0.0, 1.0, 0.0])
-        z_ee_m_ideal = R_ee_m_ideal.T @ np.array([0.0, 0.0, 1.0])
-
-        poses_4 = marker_data_4.get('captured_poses', []) if marker_data_4 else []
-        poses_5 = marker_data_5.get('captured_poses', []) if marker_data_5 else []
-        poses_6 = marker_data_6.get('captured_poses', []) if marker_data_6 else []
-
-        n6_marker_actual = self.extract_axis_from_rotations(poses_6, x_ee_m_ideal)
-        n5_marker_actual = self.extract_axis_from_rotations(poses_5, y_ee_m_ideal)
-        n4_marker_actual = self.extract_axis_from_rotations(poses_4, z_ee_m_ideal) if len(poses_4) > 0 else z_ee_m_ideal
-
-        # Compute mutual angles between normal vectors
-        ang_45 = np.degrees(np.arccos(np.clip(abs(np.dot(n4_marker_actual, n5_marker_actual)), -1.0, 1.0)))
-        ang_56 = np.degrees(np.arccos(np.clip(abs(np.dot(n5_marker_actual, n6_marker_actual)), -1.0, 1.0)))
-        ang_46 = np.degrees(np.arccos(np.clip(abs(np.dot(n4_marker_actual, n6_marker_actual)), -1.0, 1.0)))
-        ortho_err = max(abs(ang_45 - 90.0), abs(ang_56 - 90.0), abs(ang_46 - 90.0))
-
-        # Joint 6 Roll Offset Calculation (relative to Pitch axis)
-        x_col = n6_marker_actual / np.linalg.norm(n6_marker_actual)
-        ref_y = y_ee_m_ideal - np.dot(y_ee_m_ideal, x_col) * x_col
-        ref_y /= np.linalg.norm(ref_y)
-        ref_z = np.cross(x_col, ref_y)
-        diff_angle_6 = np.arctan2(np.dot(n5_marker_actual, ref_z), np.dot(n5_marker_actual, ref_y))
-        roll_corr = float(np.degrees(diff_angle_6))
-        opt_delta_6 = (calib_roll_deg if calib_roll_deg is not None else 0.0) + roll_corr
-
-        # Joint 5 Pitch Offset Calculation (orthogonal deviation between J4 and J6)
-        cross_64 = np.cross(n6_marker_actual, n4_marker_actual)
-        sign_5 = np.sign(np.dot(n5_marker_actual, cross_64)) if np.linalg.norm(cross_64) > 1e-4 else 1.0
-        pitch_corr = float((ang_46 - 90.0) * sign_5)
-        opt_delta_5 = (calib_pitch_deg if calib_pitch_deg is not None else 0.0) + pitch_corr
-
-        converged = (ortho_err < 0.35)
-
-        return {
-            'converged': bool(converged),
-            'd5_opt_deg': opt_delta_5,
-            'd6_opt_deg': opt_delta_6,
-            'opt_delta_5': opt_delta_5,
-            'opt_delta_6': opt_delta_6,
-            'recommended_joint_offset_5': opt_delta_5,
-            'recommended_joint_offset_6': opt_delta_6,
-            'ortho_err': float(ortho_err),
-            'ang_45': float(ang_45),
-            'ang_56': float(ang_56),
-            'ang_46': float(ang_46),
-            'n4_marker_actual': n4_marker_actual,
-            'n5_marker_actual': n5_marker_actual,
-            'n6_marker_actual': n6_marker_actual,
-            'x_col': x_col,
-            'ref_y': ref_y,
-            'y_ee_m_ideal': y_ee_m_ideal
-        }
-
     def compute_marker_bracket_from_orthogonal_sweeps(self, marker_data_4, marker_data_5, marker_data_6, arm_side):
         """
         Phase 2: Once Joint 5 & 6 are confirmed orthogonal, extracts pure 6-DOF marker bracket
@@ -631,7 +477,7 @@ class MarkerCalibrator(BaseCalibrator):
         pitch_e = float(nominal_rpy[1])
         roll_e = float(nominal_rpy[0])
         # v1.3 yaw is held at the design too (user decision, 2026-10-23): the real robot's J6 circle normal sat
-        # 5-7 deg off the marker rotation axis and its yaw (-92.35 / -88.34) did not fit Step 2; only logged.
+        # 5-7 deg off the marker rotation axis and its yaw (-92.35 / -88.34) did not fit Step 3; only logged.
         yaw_measured_e = float(yaw_e)
         if self.is_v13():
             yaw_e = float(nominal_rpy[2])
@@ -712,25 +558,6 @@ class MarkerCalibrator(BaseCalibrator):
         x, z = (float(v) for v in fit.x)
         at_limit = max(abs(x - x0), abs(z - z0)) >= tol - 1e-3
         return (x, float(y0), z), at_limit
-
-    def compute_unified_bracket_calibration_v1_3(self, marker_data_5, marker_data_6, arm_side, tolerance=0.5, marker_data_4=None, calib_roll_deg=None, calib_pitch_deg=None, calib_roll_or_yaw_deg=None, lock_bracket=False):
-        if calib_roll_or_yaw_deg is not None:
-            calib_roll_deg = calib_roll_or_yaw_deg
-        
-        # 1. Joint calculation
-        wrist_res = self.compute_wrist_joints_from_3axis_sweeps(
-            marker_data_4, marker_data_5, marker_data_6, arm_side,
-            calib_pitch_deg=calib_pitch_deg, calib_roll_deg=calib_roll_deg
-        )
-        # 2. Bracket calculation
-        bracket_res = self.compute_marker_bracket_from_orthogonal_sweeps(
-            marker_data_4, marker_data_5, marker_data_6, arm_side
-        )
-        
-        # Merge dictionary
-        combined = {**wrist_res, **bracket_res}
-        combined['converged'] = True
-        return combined
 
     @staticmethod
     def axis_in_marker_frame_robust(n_cam, poses, ideal_axis, outlier_floor_deg=1.0):
@@ -819,7 +646,7 @@ class MarkerCalibrator(BaseCalibrator):
 
         With J5 at 90 deg they should be; the bracket roll absorbs whatever they are off. On
         2026-09-21 a re-taught right-arm posture (J5 moved 2.7 deg by hand) measured 86.8 deg,
-        and the bracket roll (90.4 deg) moved Step 2's J0 by ~0.5 deg.
+        and the bracket roll (90.4 deg) moved Step 3's J0 by ~0.5 deg.
         Returns the deviation in degrees (or None).
         """
         n4, n6 = marker_data_4.get('axis_opt'), marker_data_6.get('axis_opt')
@@ -830,7 +657,7 @@ class MarkerCalibrator(BaseCalibrator):
         deviation = 90.0 - float(np.degrees(np.arccos(min(1.0, abs(float(n4 @ n6))))))
         if abs(deviation) > self.J5_OFF_NOMINAL_WARN_DEG and log_callback:
             log_callback(f"[WARN] {arm_side} bracket sweeps: measured J4-J6 axis angle is {90.0 - deviation:.2f} deg "
-                         f"({abs(deviation):.1f} deg from perpendicular). The bracket roll absorbs this and Step 2 "
+                         f"({abs(deviation):.1f} deg from perpendicular). The bracket roll absorbs this and Step 3 "
                          f"then shifts J0; check the sweep plots and re-run the bracket sweeps from the ready pose.")
         return deviation
 
@@ -842,7 +669,7 @@ class MarkerCalibrator(BaseCalibrator):
         # (all axes through one wrist point, J5 axis perpendicular to J4 and J6) before the bracket
         # pose is derived. Independent circle fits left the axes 1-8 mm apart and up to 3 deg off
         # orthogonal on the real robot while the fit residual stayed at 0.08 mm, and that slack went
-        # straight into the bracket pose (and from there into Step 2's J0).
+        # straight into the bracket pose (and from there into Step 3's J0).
         # The bracket translation is solved from the encoder-angle circle fits each sweep arrives
         # with (fit_circle_3d_and_6dof_misalignment: the circle is walked by the measured joint
         # angle, so chord = 2 r sin(dtheta/2) pins the radius). The refit below replaces 'radius'
@@ -1088,7 +915,7 @@ class MarkerCalibrator(BaseCalibrator):
             if self.bracket_roll_locked():
                 # The bracket seats on the flange at its design roll; the fitted roll rides on the
                 # J5-J6 orthogonality estimate and moved up to 1.5 deg between passes. On
-                # 2026-09-21 a 90.43 deg roll put ~0.5 deg into both J0 offsets in Step 2, and the
+                # 2026-09-21 a 90.43 deg roll put ~0.5 deg into both J0 offsets in Step 3, and the
                 # same data with roll 90 brought J0 back to the baseline.
                 if log_callback:
                     log_callback(f"[INFO] {arm_side} bracket roll held at the design value {nominal_vec[3]:.1f}° "
@@ -1176,11 +1003,20 @@ class MarkerCalibrator(BaseCalibrator):
             opt_res = least_squares(residuals_trans, initial_guess, bounds=(lower_bounds, upper_bounds), loss='huber')
             x_e, y_e, z_e = opt_res.x
             fit_y, fit_z = y_e, z_e
-            if abs(fit_y - y_nom) > self.BRACKET_Y_WARN_MM and log_callback:
-                log_callback(f"[WARN] {arm_side} bracket: the sweep radii put y at {fit_y:.2f} mm, "
-                             f"{abs(fit_y - y_nom):.2f} mm from the design {y_nom:.1f} mm (both brackets "
-                             f"measure 54 mm). Check the sweep plots and the marker/bracket mounting.")
-            if self.bracket_y_locked():
+            y_locked = self.bracket_y_locked()
+            if abs(fit_y - y_nom) > self.BRACKET_Y_WARN_MM:
+                if not y_locked:
+                    # With y free a bad sweep (lost marker frames, a loose bracket) would carry its y into J0
+                    # (cps C14), so it stops the run (user, 2026-11-26). 2026-11-24~26: 48 fits within 0.4 mm.
+                    raise RuntimeError(f"{arm_side} bracket: the sweep radii put y at {fit_y:.2f} mm, "
+                                       f"{abs(fit_y - y_nom):.2f} mm from the design {y_nom:.1f} mm (limit "
+                                       f"{self.BRACKET_Y_WARN_MM:.1f} mm). Check the sweep plots (lost marker frames) "
+                                       f"and the marker/bracket mounting, then run again.")
+                if log_callback:
+                    log_callback(f"[WARN] {arm_side} bracket: the sweep radii put y at {fit_y:.2f} mm, "
+                                 f"{abs(fit_y - y_nom):.2f} mm from the design {y_nom:.1f} mm (both brackets "
+                                 f"measure 54 mm). Check the sweep plots and the marker/bracket mounting.")
+            if y_locked:
                 # y is essentially the J6 sweep radius. Up to 2026-09-22 that radius came from a
                 # position-only fit, and the short arc (45 deg of a ~54 mm circle, 4 mm sagitta)
                 # turned 0.1 mm of fit error into ~1.3 mm of radius: the fitted y wandered 50-54 mm.
@@ -1206,6 +1042,9 @@ class MarkerCalibrator(BaseCalibrator):
                     if at_bound:
                         log_callback(f"[WARN] {arm_side} bracket x/z reached the ±{tol:.1f} mm assembly limit; "
                                      f"check the bracket mounting or the sweep plots.")
+            elif log_callback:
+                log_callback(f"[INFO] {arm_side} bracket y from the sweep radii {fit_y:.2f} mm (design {y_nom:.1f}, "
+                             f"marker.lock_bracket_y off); z {z_e:.2f} mm, x {x_e:.2f} mm.")
 
         print(f"DEBUG SOLVER v1.2: arm_side={arm_side}", flush=True)
         print(f"  L_5_ee = {L_5_ee:.4f}", flush=True)

@@ -62,138 +62,30 @@ def cancel_control(robot, address=None, model_name=None):
     return robot.cancel_control()
 
 
+# Robot LED around a calibration run (2026-11-24, user): off while it moves, red blinking after a
+# problem. set_led_color holds a color for `duration` s and then the robot's own LED comes back.
+CALIBRATION_LED_OFF_S = 7200.0     # longer than any run (a slow UPC run took over 40 min)
+CALIBRATION_LED_ALERT_S = 60.0
+
+
+def set_calibration_led(robot, state):
+    """state: "off" (calibration moving), "alert" (red, blinking), "pass" (green, blinking: finished with no
+    caution left, 2026-11-26 user) or "release" (hand the LED back)."""
+    if state == "off":
+        return robot.set_led_color(rby.Color(0, 0, 0), duration=CALIBRATION_LED_OFF_S)
+    if state == "alert":
+        return robot.set_led_color(rby.Color(255, 0, 0), duration=CALIBRATION_LED_ALERT_S,
+                                   blinking=True, blinking_freq=2.0)
+    if state == "pass":
+        return robot.set_led_color(rby.Color(0, 255, 0), duration=CALIBRATION_LED_ALERT_S,
+                                   blinking=True, blinking_freq=2.0)
+    if state == "release":
+        return robot.set_led_color(rby.Color(0, 0, 0), duration=0.01)
+    raise ValueError(f"Unknown LED state: {state}")
+
+
 class RobotOperations:
     """SDK operations shared by calibration controllers; no UI dependencies."""
-    @staticmethod
-    def initialize_robot(address, model, power=".*", servo=None, include_head=True):
-        robot = rby.create_robot(address, model)
-        if not robot.connect():
-            logging.error(f"Failed to connect robot {address}")
-            return None
-        
-        # Safety check: Verify actual connected robot model matches expected model
-        try:
-            robot_info = robot.get_robot_info()
-            actual_model = robot_info.robot_model_name.lower()
-            expected_model = model.lower()
-            if actual_model != expected_model:
-                logging.warning(f"Model mismatch! UI selected model: {model}, but actual robot model is: {robot_info.robot_model_name}. Auto-reconnecting with actual model...")
-                robot.disconnect()
-                robot = rby.create_robot(address, robot_info.robot_model_name)
-                if not robot.connect():
-                    logging.error(f"Failed to connect robot {address} with actual model {robot_info.robot_model_name}")
-                    return None
-        except Exception as e:
-            logging.error(f"Failed to verify robot model: {e}")
-            robot.disconnect()
-            return None
-
-        # Check if connecting to localhost/simulator
-        is_local = any(loc in str(address) for loc in ["127.0.0.1", "localhost", "0.0.0.0"])
-
-        # Check if power is ON; if not, turn on power
-        try:
-            power_pattern = ".*" if is_local else "48v"
-            if not robot.is_power_on(power_pattern):
-                logging.info(f"Power ({power_pattern}) is not ON. Turning power on...")
-                if not robot.power_on(power_pattern):
-                    logging.error(f"Failed to turn power ({power_pattern}) on.")
-                    robot.disconnect()
-                    return None
-                time.sleep(1.0)
-            else:
-                logging.info(f"Power ({power_pattern}) is already ON.")
-        except Exception as e:
-            logging.error(f"Failed to check or set power status: {e}")
-            robot.disconnect()
-            return None
-
-        # Wait 1 second
-        time.sleep(1.0)
-
-        # Check and reset control manager fault if necessary
-        try:
-            cm_state = robot.get_control_manager_state().state
-            if cm_state in [
-                rby.ControlManagerState.State.MajorFault,
-                rby.ControlManagerState.State.MinorFault,
-            ]:
-                logging.warning("Control manager is in fault state. Resetting...")
-                robot.reset_fault_control_manager()
-                time.sleep(0.5)
-            cm_state = robot.get_control_manager_state().state
-            is_cm_enabled = (cm_state == rby.ControlManagerState.State.Enabled)
-        except Exception as e:
-            logging.warning(f"Failed to check control manager state: {e}")
-            is_cm_enabled = False
-
-        # Configure servo pattern based on include_head flag (independent of physical hardware)
-        if servo is not None and servo != ".*":
-            target_servo_pattern = servo
-        elif is_local:
-            target_servo_pattern = ".*"
-        else:
-            target_servo_pattern = "^(?!.*wheel).*$" if include_head else "^(?!.*(head|wheel)).*$"
-
-        # Check if servos are ON
-        try:
-            is_servo_ok = robot.is_servo_on(target_servo_pattern)
-        except Exception as e:
-            logging.warning(f"Failed to check servo status: {e}")
-            is_servo_ok = False
-
-        def enable_cm_helper(r):
-            try:
-                cm_state_post = r.get_control_manager_state()
-                if cm_state_post.state in [
-                    rby.ControlManagerState.State.MajorFault,
-                    rby.ControlManagerState.State.MinorFault,
-                ]:
-                    logging.warning(f"Control manager is in fault state: {cm_state_post.state}. Resetting...")
-                    if not r.reset_fault_control_manager():
-                        logging.error("Failed to reset control manager")
-                
-                cm_state_post = r.get_control_manager_state()
-                if cm_state_post.state == rby.ControlManagerState.State.Enabled:
-                    logging.info("Control manager is already enabled. Re-enabling with unlimited_mode_enabled=True...")
-                    try:
-                        r.disable_control_manager()
-                        time.sleep(0.5)
-                    except Exception as ex:
-                        logging.warning(f"Failed to disable control manager: {ex}")
-                
-                logging.info("Enabling control manager with unlimited_mode_enabled=True...")
-                if not r.enable_control_manager(unlimited_mode_enabled=True):
-                    logging.error("Failed to enable control manager with unlimited_mode_enabled=True")
-                else:
-                    time.sleep(1.0)
-            except Exception as ex:
-                logging.error(f"Failed to configure control manager: {ex}")
-
-        if is_servo_ok:
-            logging.info("Servos are ON. Ensuring Control Manager is enabled with unlimited mode...")
-            enable_cm_helper(robot)
-        else:
-            # Otherwise, disable control manager first, then turn on servos and enable
-            logging.info("Servos are not ON. Disabling Control Manager first to turn on servos...")
-            if is_cm_enabled:
-                try:
-                    robot.disable_control_manager()
-                    time.sleep(0.5)
-                except Exception as e:
-                    logging.warning(f"Failed to disable control manager: {e}")
-            
-            logging.info(f"Turning servos on with pattern '{target_servo_pattern}'...")
-            if not robot.servo_on(target_servo_pattern):
-                logging.error(f"Failed to turn servos on with pattern '{target_servo_pattern}'.")
-            else:
-                time.sleep(0.5)
-            
-            enable_cm_helper(robot)
-
-        return robot
-
-
     @staticmethod
     def terminate_robot(robot):
         if robot:
@@ -252,6 +144,11 @@ class RobotOperations:
             model = robot.model()
             has_head = hasattr(model, 'head_idx') and len(model.head_idx) > 0
             if not has_head:
+                head = None
+            elif getattr(self, 'include_head_motion', True) is False:
+                # Head-less setup: the head servos are left off on connect, and a command to them faults
+                # the control manager (2026-11-20, user report).
+                logging.warning("Head command dropped: head motion is off (head servos are not enabled).")
                 head = None
 
         if apply_offsets and hasattr(self, 'joint_offsets') and self.joint_offsets is not None:

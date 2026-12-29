@@ -17,6 +17,9 @@ common:
   save:
     en: "Save"
     ko: "저장"
+  close:
+    en: "Close"
+    ko: "닫기"
   status_waiting:
     en: "Status: Waiting"
     ko: "상태: 대기 중"
@@ -53,6 +56,9 @@ common:
   camera_failed_msg:
     en: "Could not connect to RealSense camera:\n{error}\n\nPlease check the USB 3 cable connection."
     ko: "RealSense 카메라에 연결하지 못했습니다:\n{error}\n\nUSB 3 케이블 연결을 확인하세요."
+  camera_rule_missing:
+    en: "This PC also has no RealSense USB permission rule (needed once per Linux PC). With internet access, run these in a terminal, then unplug the camera and plug it in again:\n\nsudo apt install -y curl\nsudo curl -fL https://raw.githubusercontent.com/IntelRealSense/librealsense/master/config/99-realsense-libusb.rules -o /etc/udev/rules.d/99-realsense-libusb.rules\nsudo udevadm control --reload-rules && sudo udevadm trigger"
+    ko: "이 PC에는 RealSense USB 권한 규칙도 없습니다 (리눅스 PC마다 한 번 필요). 인터넷이 되는 상태에서 터미널에 아래 명령을 실행한 뒤, 카메라를 뽑았다 다시 꽂으세요.\n\nsudo apt install -y curl\nsudo curl -fL https://raw.githubusercontent.com/IntelRealSense/librealsense/master/config/99-realsense-libusb.rules -o /etc/udev/rules.d/99-realsense-libusb.rules\nsudo udevadm control --reload-rules && sudo udevadm trigger"
   auto_exposure:
     en: "Enable Auto Exposure"
     ko: "자동 노출 활성화"
@@ -73,6 +79,9 @@ main_tabs:
   tab_step2:
     en: "Step 2"
     ko: "Step 2"
+  tab_step3:
+    en: "Step 3"
+    ko: "Step 3"
   tab_camera:
     en: "Camera"
     ko: "카메라"
@@ -100,9 +109,58 @@ main_tabs:
   intrinsics_calculating:
     en: "Calculating the calibration. Please wait..."
     ko: "보정값을 계산하고 있습니다. 잠시 기다려 주세요..."
+  checker_size_title:
+    en: "Printed Checker Size"
+    ko: "출력한 체커 크기"
+  checker_size_help:
+    en: "How to Measure"
+    ko: "재는 방법"
+  checker_size_guide:
+    en: "A checker is one solid black square (blue in the picture), not the patterned marker marked with a red X.\nMeasure the red lengths, then enter width ÷ 7 and height ÷ 5.\nDefault {nominal} mm, accepted {low} to {high} mm."
+    ko: "체커는 무늬 없는 검은 사각형 한 칸(그림의 파란 칸)입니다. 빨간 X로 표시한 무늬 있는 칸(마커)이 아닙니다.\n그림의 빨간 길이를 자로 재서 가로는 7, 세로는 5로 나눈 값을 넣으세요.\n기본값 {nominal} mm, 입력 범위 {low}~{high} mm."
+  checker_width:
+    en: "Width W"
+    ko: "가로 W"
+  checker_height:
+    en: "Height H"
+    ko: "세로 H"
   camera_info_none:
     en: "No camera connected"
     ko: "카메라가 연결되지 않았습니다"
+  tab_perf_check:
+    en: "Check"
+    ko: "성능 확인"
+  perf_check:
+    title:
+      en: "Runs the selected ready poses and sweeps to look at the numbers. Nothing is applied."
+      ko: "고른 레디 자세와 스윕을 실행해 값만 확인합니다. 결과는 반영하지 않습니다."
+    arms:
+      en: "Arms:"
+      ko: "팔:"
+    arm_right:
+      en: "Right arm"
+      ko: "오른팔"
+    arm_left:
+      en: "Left arm"
+      ko: "왼팔"
+    marker:
+      en: "Marker"
+      ko: "마커"
+    row_ready:
+      en: "Ready pose"
+      ko: "레디자세"
+    row_sweep:
+      en: "Sweep"
+      ko: "스윕"
+    run:
+      en: "RUN"
+      ko: "실행"
+    note:
+      en: "Order: right then left arm, J5 → J3 → J6 → marker. A sweep comes with its ready pose."
+      ko: "순서: 오른팔 → 왼팔, J5 → J3 → J6 → 마커. 스윕을 고르면 그 레디자세도 함께 실행합니다."
+    nothing_selected:
+      en: "Select at least one arm and one item."
+      ko: "팔과 항목을 하나 이상 고르세요."
 
 wizard:
   title:
@@ -123,6 +181,28 @@ wizard:
     run_collect_n: {en: "Pose collection {n}/{total}", ko: "자세 수집 {n}/{total}"}
     run_solve: {en: "Solve and verify", ko: "계산 · 검증"}
     skipped: {en: "{name} (skipped)", ko: "{name} (건너뜀)"}
+  # Run-line cautions (core/calibration/sequences/run_warnings.py), 2026-11-24 (user).
+  run_warn:
+    arm_right: {en: "right arm", ko: "오른팔"}
+    arm_left: {en: "left arm", ko: "왼팔"}
+    iter_cap: {en: "{arm} {joint} used all {n} iterations before it settled", ko: "{arm} {joint}가 반복 {n}회를 모두 쓰고서야 수렴함"}
+    offset_clamped: {en: "{arm} {joint} offset was cut at its safe limit", ko: "{arm} {joint} 오프셋이 안전 한도에서 잘림"}
+    j6_methods: {en: "{arm} J6: the two methods differ by {diff}° (check the bracket mounting)", ko: "{arm} J6 두 방법이 {diff}° 다름 (브라켓 장착 확인)"}
+    bracket_limit: {en: "{arm} bracket position reached its limit around the design value", ko: "{arm} 브라켓 위치가 설계값 기준 한도에 닿음"}
+    sweep_gap: {en: "{arm} {joint} sweep: the marker was not seen over {gap}° of the arc (check the pose and the view)", ko: "{arm} {joint} 스윕 중 {gap}° 구간에서 마커가 안 잡힘 (자세·가림 확인)"}
+    pass_change: {en: "{arm} values still moved between passes (J6 {joint6_deg}°, J5 {joint5_deg}°, J3 {joint3_deg}°, bracket {bracket_pos_mm} mm)", ko: "{arm} 회차 사이 값이 아직 움직임 (J6 {joint6_deg}°, J5 {joint5_deg}°, J3 {joint3_deg}°, 브라켓 {bracket_pos_mm} mm)"}
+    step3_no_base_poses: {en: "Step 3 had no base poses, only {poses} poses (the right hand started past max_x {max_x} m); the result rests on far fewer views", ko: "Step 3 기본 자세가 모두 빠지고 {poses}자세만 찍음 (시작할 때 오른손이 max_x {max_x} m보다 앞에 있었음). 결과의 근거가 크게 줄었음"}
+    camera_range: {en: "camera position at the end of its allowed range ({ends})", ko: "카메라 위치가 허용 범위 끝에 걸림 ({ends})"}
+    marker_bound: {en: "{sides} marker position reached its ±{bound} mm search range (check that the head is fixed firmly)", ko: "{sides} 마커 위치가 추정 범위 ±{bound} mm 끝에 걸림 (헤드 고정 상태 확인)"}
+    head_angle_bound: {en: "the head-camera step stopped at the end of its search range for: {angles} (that value was not found, only limited)", ko: "헤드 카메라 단계가 추정 범위 끝에서 멈춤: {angles} (찾은 값이 아니라 범위에 막힌 값)"}
+    head_tilt_gap: {en: "head tilt differs between the head-camera step ({step2}°) and the final solve ({step3}°) by more than {limit}°", ko: "헤드 tilt가 헤드 카메라 단계({step2}°)와 최종 계산({step3}°)에서 {limit}° 넘게 다름"}
+    check_pose_gap: {en: "at the check pose the camera sees the hands {gap} mm apart front-back / up-down (x {dx}, z {dz} mm; limit {limit} mm)", ko: "체크포즈에서 카메라가 본 양손 앞뒤·높이 차가 {gap} mm (x {dx}, z {dz} mm, 기준 {limit} mm)"}
+    check_pose_unseen: {en: "the check pose could not be checked by the camera (see the log)", ko: "체크포즈를 카메라로 확인하지 못함 (로그 참고)"}
+    click_for_log: {en: "(click here for the log lines behind these cautions)", ko: "(누르면 주의 내용의 로그를 볼 수 있습니다)"}
+    log_title: {en: "Calibration cautions and their log", ko: "보정 주의 내용과 로그"}
+    log_header: {en: "Warning lines in the log:", ko: "로그의 경고 줄:"}
+    log_none: {en: "(no warning lines were logged for this stage)", ko: "(이 단계에서 기록된 경고 줄이 없습니다)"}
+    log_close: {en: "Close", ko: "닫기"}
   btn_start_wizard:
     en: "Start"
     ko: "시작"
@@ -145,8 +225,8 @@ wizard:
     en: "Start Calibration"
     ko: "캘리브레이션 시작"
   btn_open_feed:
-    en: "Open Camera Feed"
-    ko: "카메라 피드 열기"
+    en: "Open Live View"
+    ko: "라이브 뷰 열기"
   btn_stop_motion:
     en: "Stop Motion"
     ko: "모션 정지"
@@ -177,7 +257,13 @@ wizard:
     reset_done: {en: "Home Offset Reset complete", ko: "홈 오프셋 리셋 완료"}
     int_waiting: {en: "Status: Waiting for captures (16 frames needed)", ko: "상태: 캡처 대기 (16장 필요)"}
     int_captured: {en: "Captured Frames: {frames} / 16", ko: "캡처한 프레임: {frames} / 16"}
+    int_hint_ok: {en: "Board fits the blue box. Press CAPTURE (C).", ko: "보드가 파란 상자에 맞습니다. 캡처(C)를 누르세요."}
+    int_hint_no_board: {en: "Board not found. Show the whole board to the camera.", ko: "보드를 찾지 못했습니다. 보드 전체가 화면에 보이게 하세요."}
+    int_hint_far: {en: "Come closer.", ko: "더 가까이 오세요."}
+    int_hint_close: {en: "Move back.", ko: "더 멀리 가세요."}
+    int_refused: {en: "Not captured. {reason}", ko: "캡처하지 않았습니다. {reason}"}
     int_ok: {en: "Status: Calibration OK (RMS: {rms})", ko: "상태: 보정 완료, RMS {rms}"}
+    int_warn: {en: "Status: done, but low quality (RMS {rms} px, fx error {fx_std} px; limits {rms_limit} / {fx_limit}). Capture again.", ko: "상태: 보정됐지만 품질 낮음 (RMS {rms} px, fx 오차 {fx_std} px, 기준 {rms_limit} / {fx_limit}). 다시 촬영 권장"}
     int_ready: {en: "Status: {frames} / 16 frames captured. Ready to calibrate.", ko: "상태: {frames} / 16장 캡처 완료. 보정 실행 가능"}
     int_need: {en: "Status: {frames} / 16 frames captured (16 needed)", ko: "상태: {frames} / 16장 캡처 (16장 필요)"}
     int_need_all: {en: "Status: All 16 frames are needed to run the calibration!", ko: "상태: 보정하려면 16장을 모두 캡처해야 합니다!"}
@@ -222,16 +308,41 @@ wizard:
       cam_unknown:
         en: "unknown"
         ko: "확인 불가"
+    slide_camera_connect:
+      title:
+        en: "0. Camera Connection"
+        ko: "0. 카메라 연결"
+      steps:
+        en: "1. Connect the RealSense camera to a USB 3.0 port (blue, or marked SS) with a USB 3.0 cable.\n2. Close any other program that uses the camera (e.g. RealSense Viewer).\n3. Press [Connect Camera]. When the model and serial number appear below, press [Next]."
+        ko: "1. RealSense 카메라를 USB 3.0 케이블로 USB 3.0 포트(파란색 또는 SS 표시)에 연결하세요.\n2. 카메라를 쓰는 다른 프로그램(RealSense Viewer 등)을 닫으세요.\n3. [카메라 연결]을 누르세요. 아래에 모델과 시리얼 번호가 나오면 [다음]을 누르세요."
+      btn_connect:
+        en: "Connect Camera"
+        ko: "카메라 연결"
+      st_not_connected:
+        en: "Camera not connected."
+        ko: "카메라가 연결되지 않았습니다."
+      st_connecting:
+        en: "Connecting to the camera..."
+        ko: "카메라 연결 중..."
+      st_connected:
+        en: "Connection complete: {model} (S/N {serial})\n{intrinsics}"
+        ko: "연결 완료: {model} (S/N {serial})\n{intrinsics}"
+      st_ui_only:
+        en: "UI-only (simulation) mode: no camera is needed. Press [Next]."
+        ko: "UI 전용(시뮬레이션) 모드에서는 카메라가 필요 없습니다. [다음]을 누르세요."
+      failed_msg:
+        en: "The camera could not be connected. Check the USB 3.0 cable and port, close other camera programs, then press [Connect Camera] again. The log shows the error."
+        ko: "카메라를 연결하지 못했습니다. USB 3.0 케이블과 포트를 확인하고 카메라를 쓰는 다른 프로그램을 닫은 뒤 [카메라 연결]을 다시 누르세요. 오류 내용은 로그에 있습니다."
     slide_intrinsics_prep:
       title:
-        en: "0. Before Camera Distortion Calibration"
-        ko: "0. 카메라 왜곡 보정 준비"
+        en: "0-1. Before Camera Distortion Calibration"
+        ko: "0-1. 카메라 왜곡 보정 준비"
       notice:
         en: "This camera has no registered distortion calibration yet. Without the camera's distortion calibration, the accuracy may be lower."
         ko: "이 카메라는 아직 등록된 왜곡 보정값이 없습니다. 카메라의 왜곡 보정을 하지 않을 경우, 정확도가 저하될 수 있습니다."
       steps:
-        en: "1. Print the calibration board that comes with the program ({file}) on A4 paper at actual size (100%, no scaling).\n2. Lay the printed board on a flat surface or stick it to a flat board, without wrinkles or bends.\n3. When it is ready, press Next: the calibration screen opens, and you show the board to the camera in several poses."
-        ko: "1. 프로그램과 함께 들어 있는 보정판 파일({file})을 A4 용지에 실제 크기(100%, 크기 조정 없음)로 인쇄하세요.\n2. 인쇄한 보정판을 구겨지거나 휘지 않게 평평한 곳에 놓거나 평평한 판에 붙이세요.\n3. 준비가 되면 [다음]을 누르세요. 보정 화면이 열리고, 보정판을 카메라 앞에서 여러 자세로 보여 줍니다."
+        en: "1. Print the calibration board that comes with the program ({file}) on A4 paper at actual size (100%, no scaling).\n2. Lay the printed board on a flat surface or stick it to a flat board, without wrinkles or bends.\n3. The print can come out at a different size, so measure the checker and enter its size below.\n4. When it is ready, press Next: the calibration screen opens, and you show the board to the camera in several poses."
+        ko: "1. 프로그램과 함께 들어 있는 보정판 파일({file})을 A4 용지에 실제 크기(100%, 크기 조정 없음)로 인쇄하세요.\n2. 인쇄한 보정판을 구겨지거나 휘지 않게 평평한 곳에 놓거나 평평한 판에 붙이세요.\n3. 출력물은 크기가 조금 다르게 나올 수 있으니, 체커 크기를 재서 아래 칸에 넣으세요.\n4. 준비가 되면 [다음]을 누르세요. 보정 화면이 열리고, 보정판을 카메라 앞에서 여러 자세로 보여 줍니다."
       btn_open:
         en: "Open the Board File (PDF) to Print"
         ko: "인쇄할 보정판 PDF 파일 열기"
@@ -252,8 +363,11 @@ wizard:
         en: "Status: waiting"
         ko: "상태: 대기 중"
       status_moving:
-        en: "Status: moving to the gripper-change pose..."
-        ko: "상태: 그리퍼 교체 자세로 이동 중..."
+        en: "Status: moving to the gripper-change pose... (STOP halts the arms)"
+        ko: "상태: 그리퍼 교체 자세로 이동 중... (정지 버튼으로 멈춤)"
+      status_stopped:
+        en: "Stopped part way. Press the move button again to carry on."
+        ko: "중간에 멈췄습니다. 이동 버튼을 다시 누르면 이어서 이동합니다."
       status_done:
         en: "Pose reached and gripper power OFF"
         ko: "자세 도착, 그리퍼 전원 꺼짐"
@@ -271,8 +385,8 @@ wizard:
         en: "Gripper Removal"
         ko: "그리퍼 분리 안내"
       inst1:
-        en: "Remove grippers on both arms if mounted (refer to <a href=\"https://rainbowco-my.sharepoint.com/:p:/g/personal/support_rainbow-robotics_com/IQBQNoNxvENnSIt29V1aNsCCAYICOBKbsLJnAnvFFuTkA80?e=AEW1KM\" style=\"color: #00e5ff;\">Disassembly Guide</a>). The marker brackets are attached in the next step."
-        ko: "양쪽 로봇 팔에 장착된 그리퍼를 제거하십시오 (<a href=\"https://rainbowco-my.sharepoint.com/:p:/g/personal/support_rainbow-robotics_com/IQBQNoNxvENnSIt29V1aNsCCAYICOBKbsLJnAnvFFuTkA80?e=AEW1KM\" style=\"color: #00e5ff;\">그리퍼 해체 가이드</a>). 마커 브라켓은 다음 단계에서 부착합니다."
+        en: "Remove grippers on both arms if mounted (Disassembly Guide: <a href=\"{url}\" style=\"color: #00e5ff;\">High-Speed Gripper</a>). The marker brackets are attached in the next step."
+        ko: "양쪽 로봇 팔에 장착된 그리퍼를 제거하십시오 (그리퍼 해체 가이드: <a href=\"{url}\" style=\"color: #00e5ff;\">고속 그리퍼</a>). 마커 브라켓은 다음 단계에서 부착합니다."
     slide_marker_bracket:
       title:
         en: "5. Marker Bracket Attachment"
@@ -421,8 +535,8 @@ wizard:
         ko: "확인 완료. 이제 4) 제로 포즈로 이동하세요."
     slide_3:
       title:
-        en: "0-1. Camera Distortion Calibration (Intrinsics)"
-        ko: "0-1. 카메라 왜곡 보정 (내부 파라미터)"
+        en: "0-2. Camera Distortion Calibration (Intrinsics)"
+        ko: "0-2. 카메라 왜곡 보정 (내부 파라미터)"
       skip_hint:
         en: "Skipping this calibration may lower the accuracy."
         ko: "이 보정을 건너뛰면 정확도가 저하될 수 있습니다."
@@ -470,15 +584,12 @@ wizard:
         en: "1. Robot Connection"
         ko: "1. 로봇 연결"
       box_title:
-        en: "2) Robot Connection & Initialization"
-        ko: "2) 로봇 연결 및 초기화"
+        en: "Robot Connection && Initialization"
+        ko: "로봇 연결 및 초기화"
       inst1:
         en: "Connect to the robot using the configured IP address."
         ko: "설정된 IP 주소를 사용하여 로봇에 연결하십시오."
 
-      additional_bracket_query:
-        en: "1) Are you using an additional camera bracket?"
-        ko: "1) 추가 카메라 브라켓을 사용하시나요?"
       run_where:
         en: "Where is this program running?"
         ko: "이 프로그램을 어디서 실행하나요?"
@@ -489,11 +600,11 @@ wizard:
         en: "On an external PC"
         ko: "외부 PC"
       "yes":
-        en: "Yes"
-        ko: "예"
+        en: "Mounted on the chest\n(no head calibration)"
+        ko: "가슴에 체결하여 진행\n(헤드 보정 X)"
       "no":
-        en: "No"
-        ko: "아니오"
+        en: "Mounted on the head\n(with head calibration)"
+        ko: "헤드에 체결하여 진행\n(헤드 보정 포함)"
     slide_6:
       title:
         en: "7. Home Offset Position Setup"
@@ -544,10 +655,21 @@ wizard:
       stop_desc:
         en: "Emergency stop on abnormal motion ->"
         ko: "비정상 동작 시 모션 정지 ->"
+    # 2026-11-24 (user): the check pose split off the apply slide.
+    slide_check_pose:
+      title:
+        en: "9. Check Pose"
+        ko: "9. 체크 자세 확인"
+      desc:
+        en: "1) Move to the check pose with the original or the calibrated offsets and see whether the two arms stand symmetrically.\n2) At the check pose, hold a button below to bring the hands together or move them apart and compare them up close."
+        ko: "1) 원본 또는 보정 오프셋으로 체크 자세에 가서 두 팔이 대칭인지 확인하세요.\n2) 체크 자세에 도착하면 아래 버튼을 누르고 있는 동안 양손을 모으거나 벌려 가까이에서 비교할 수 있습니다."
+      gap_hint:
+        en: "2) The arms move toward that pose only while you hold the button and stop when you let go:  → ←  together   |   ← →  apart"
+        ko: "2) 버튼을 누르고 있는 동안만 그 자세로 움직이고, 손을 떼면 멈춥니다:  → ←  모으기   |   ← →  벌리기"
     slide_8:
       title:
-        en: "9. Apply Home Offset"
-        ko: "9. 홈 오프셋 적용"
+        en: "10. Apply Home Offset"
+        ko: "10. 홈 오프셋 적용"
       desc:
         en: "Review and apply the calculated optimized home offset to the robot."
         ko: "계산된 최적화 홈 오프셋을 검토하고 로봇에 적용합니다."
@@ -555,43 +677,47 @@ wizard:
         en: "Apply Home Offset Instructions"
         ko: "홈 오프셋 적용 지침 사항"
       inst1:
-        en: "1. Comparison: Review and compare offsets before and after calibration using 'Baseline' and 'Optimized'."
-        ko: "1. 비교: 'Baseline' 및 'Optimized'를 선택하여 보정 전후 오프셋을 비교해 볼 수 있습니다."
+        en: "1. Zero Pose Check: Use 'Rollback Zero Pose' / 'New Offset Zero Pose' to move the joints to zero with the original or the calibrated offsets and compare them."
+        ko: "1. 제로 포즈 검사: '원본 제로 자세' / '보정 제로 자세'를 눌러 기존 영점과 보정된 영점으로 각각 이동해 비교하세요."
       inst2:
-        en: "2. Zero Pose Check: Use 'Rollback Zero Pose' / 'New Offset Zero Pose' to move the joints to zero with the original or the calibrated offsets and compare them."
-        ko: "2. 제로 포즈 검사: '원본 제로 자세' / '보정 제로 자세'를 눌러 기존 영점과 보정된 영점으로 각각 이동해 비교하세요."
-      inst3:
-        en: "3. Symmetry Check: Use 'Rollback Check Pose' / 'New Offset Check Pose' to verify if both robot arms are symmetrical."
-        ko: "3. 대칭성 검사: '원본 체크 자세' / '보정 체크 자세'를 눌러 두 팔이 대칭을 이루는지 확인하세요."
-      inst4:
-        en: "4. Apply / Rollback: click 'Apply New Offset' to apply the calibrated values, or 'Rollback Joint' to go back to the original values."
-        ko: "4. 적용/롤백: 보정값을 쓰려면 '신규 보정 적용', 원래 값으로 되돌리려면 '기존 영점 복구'를 누르세요."
+        en: "2. Apply / Rollback: click 'Apply New Offset' to apply the calibrated values, or 'Rollback Joint' to go back to the original values."
+        ko: "2. 적용/롤백: 보정값을 쓰려면 '신규 보정 적용', 원래 값으로 되돌리려면 '기존 영점 복구'를 누르세요."
       btn_apply:
         en: "Apply Home Offset"
         ko: "홈 오프셋 적용"
       btn_rollback_zero:
-        en: "2) Rollback Zero Pose"
-        ko: "2) 원본 제로 자세"
+        en: "1) Rollback Zero Pose"
+        ko: "1) 원본 제로 자세"
       btn_new_offset_zero:
-        en: "2) New Offset Zero Pose"
-        ko: "2) 보정 제로 자세"
+        en: "1) New Offset Zero Pose"
+        ko: "1) 보정 제로 자세"
       btn_rollback_preview:
-        en: "3) Rollback Check Pose"
-        ko: "3) 원본 체크 자세"
+        en: "1) Rollback Check Pose"
+        ko: "1) 원본 체크 자세"
       btn_new_offset_preview:
-        en: "3) New Offset Check Pose"
-        ko: "3) 보정 체크 자세"
+        en: "1) New Offset Check Pose"
+        ko: "1) 보정 체크 자세"
       btn_rollback_joint:
-        en: "4) Rollback Joint"
-        ko: "4) 기존 영점 복구"
+        en: "2) Rollback Joint"
+        ko: "2) 기존 영점 복구"
       btn_apply_new_offset:
-        en: "4) Apply New Offset"
-        ko: "4) 신규 보정 적용"
+        en: "2) Apply New Offset"
+        ko: "2) 신규 보정 적용"
 
   step6:
     no_json:
       en: "No {state} JSON found."
       ko: "{state} 설정 파일을 찾을 수 없습니다."
+    # Gather / spread at the check pose, held (2026-11-24, user).
+    btn_gather: {en: "→   ←", ko: "→   ←"}
+    btn_spread: {en: "←   →", ko: "←   →"}
+    gap_moving_gather: {en: "Status: bringing the hands together... (let go to stop)", ko: "상태: 양손을 모으는 중... (손을 떼면 멈춤)"}
+    gap_moving_spread: {en: "Status: moving the hands apart... (let go to stop)", ko: "상태: 양손을 벌리는 중... (손을 떼면 멈춤)"}
+    gap_done_gather: {en: "Status: hands brought together (100 mm closer than the check pose).", ko: "상태: 양손을 다 모았습니다 (확인 자세보다 100 mm 가까움)."}
+    gap_done_spread: {en: "Status: back at the check pose.", ko: "상태: 확인 자세로 돌아왔습니다."}
+    gap_stopped: {en: "Status: stopped where you let go. Press and hold again to carry on.", ko: "상태: 손을 뗀 자리에서 멈췄습니다. 다시 누르고 있으면 이어서 움직입니다."}
+    gap_error: {en: "Status: the move failed ({error}).", ko: "상태: 이동 실패 ({error})"}
+    gap_unavailable: {en: "No hands-together pose for v{version} yet.", ko: "v{version}에는 아직 양손 모으기 자세가 없습니다."}
     moving_check:
       en: "Status: Moving to {state} check posture..."
       ko: "상태: {state} 체크 자세로 이동 중..."
@@ -723,28 +849,13 @@ dialogs:
         2. 중력 보상: 버튼을 누르고 있는 동안 중력 보상(직접 교시 모드)이 활성화됩니다.
         3. 수동 이동: 버튼을 누른 상태에서 지정된 기준 자세(어깨 롤 몸쪽 회전, 팔꿈치 후방 밀착)로 손으로 직접 조작하여 맞춥니다.
         4. 해제: 자세가 구비되면 버튼에서 손을 뗍니다.
-  camera_intrinsics_warning:
+  old_file_version:
     title:
-      en: "Camera Intrinsics Warning"
-      ko: "카메라 내부 파라미터 경고"
+      en: "Old File Version"
+      ko: "파일 버전이 낮습니다"
     text:
-      en: "Connected camera model ({connected_model}) does not match camera model in intrinsics calibration file ({calib_device})."
-      ko: "연결된 카메라 기종({connected_model})과 내부 파라미터 파일의 기종({calib_device})이 다릅니다."
-    informative_text:
-      en: "Please recalibrate the camera intrinsics (camera_intrinsics.yaml) for the connected model."
-      ko: "내부 파라미터(camera_intrinsics.yaml)를 현재 카메라에 맞게 보정해 주세요."
-
-  camera_intrinsics_missing:
-    title:
-      en: "Camera Intrinsics Not Found"
-      ko: "카메라 내부 파라미터 없음"
-    text:
-      en: "No saved intrinsics calibration for the connected camera ({connected_model}); config/camera_intrinsics_{store}.yaml does not exist."
-      ko: "연결된 카메라({connected_model})의 내부 파라미터 보정 파일이 없습니다. (config/camera_intrinsics_{store}.yaml 없음)"
-    informative_text:
-      en: "The camera's factory intrinsics are being used for now, so marker poses will be less accurate. Run Step 1 (Camera Intrinsics Calibration) and save the result; it is stored per camera model, so this is asked only once for each camera."
-      ko: "지금은 카메라의 공장 출하 내부 파라미터로 동작하므로 마커 자세 정확도가 떨어집니다. Step 1(카메라 내부 파라미터 보정)을 실행하고 결과를 저장해 주세요. 기종별로 저장되므로 카메라마다 한 번만 하면 됩니다."
-
+      en: "These files were written by an older version of this app and are no longer read. Bring them to the current format before calibrating:"
+      ko: "아래 파일은 이전 버전 앱이 만든 형식이라 더는 읽지 않습니다. 현재 형식으로 바꾼 뒤 보정하세요:"
   camera_extrinsics_missing:
     title:
       en: "Camera Bracket Data Not Found"
@@ -803,8 +914,8 @@ dialogs:
       en: "Manual Teaching Steps"
       ko: "수동 위치 교시 절차"
     feed_box_title:
-      en: "Live Camera Feed"
-      ko: "실시간 카메라 피드"
+      en: "Live View"
+      ko: "라이브 뷰"
     feed_loading:
       en: "Camera Feed Loading..."
       ko: "카메라 피드 로딩 중..."
@@ -838,7 +949,7 @@ dialogs:
         Measured gap (camera horizontal axis): {gap} cm
         Required minimum: {min_gap} cm
 
-        The arms may collide while they move to collect Step 2 data.
+        The arms may collide while they move to collect Step 3 data.
         Press OK to open the spacing monitor, then widen the distance between the two markers with direct teaching.
       ko: |
         두 마커의 간격이 너무 가깝습니다.
@@ -846,7 +957,7 @@ dialogs:
         측정 간격 (카메라 가로축): {gap} cm
         최소 기준: {min_gap} cm
 
-        Step 2 데이터 수집 중 팔이 움직이면서 충돌할 수 있습니다.
+        Step 3 데이터 수집 중 팔이 움직이면서 충돌할 수 있습니다.
         확인을 누르면 간격 모니터 창이 열립니다. 직접 교시로 두 마커 사이를 벌려 주세요.
     monitor_title:
       en: "Marker Spacing Monitor"
@@ -855,8 +966,8 @@ dialogs:
       en: "⚠ Widen the arms: markers are too close"
       ko: "⚠ 팔 간격 벌리기: 마커가 너무 가깝습니다"
     monitor_desc:
-      en: "Press the teaching button and move the arms apart, keeping both markers in view of the camera. The gap turns green at {min_gap} cm or more; then press [Spacing Done]. Step 2 continues from this posture without checking the spacing again."
-      ko: "티칭 버튼을 누르고 두 마커가 카메라에 보이도록 유지하면서 팔 사이를 벌리세요. 간격이 {min_gap} cm 이상이 되면 초록색으로 바뀌고, 그때 [간격 조정 완료]를 누르세요. 이후 Step 2는 이 자세에서 간격을 다시 확인하지 않고 진행합니다."
+      en: "Press the teaching button and move the arms apart, keeping both markers in view of the camera. The gap turns green at {min_gap} cm or more; then press [Spacing Done]. Step 3 continues from this posture without checking the spacing again."
+      ko: "티칭 버튼을 누르고 두 마커가 카메라에 보이도록 유지하면서 팔 사이를 벌리세요. 간격이 {min_gap} cm 이상이 되면 초록색으로 바뀌고, 그때 [간격 조정 완료]를 누르세요. 이후 Step 3는 이 자세에서 간격을 다시 확인하지 않고 진행합니다."
     gap_value:
       en: "Marker gap: {gap} cm  (minimum {min_gap} cm)"
       ko: "마커 간격: {gap} cm  (기준 {min_gap} cm 이상)"
@@ -864,11 +975,11 @@ dialogs:
       en: "Marker not visible: keep both markers in view  (minimum {min_gap} cm)"
       ko: "마커가 보이지 않음: 두 마커가 모두 보이게 하세요  (기준 {min_gap} cm 이상)"
     btn_done:
-      en: "Spacing Done (Continue Step 2)"
-      ko: "간격 조정 완료 (Step 2 계속)"
+      en: "Spacing Done (Continue Step 3)"
+      ko: "간격 조정 완료 (Step 3 계속)"
     btn_cancel:
-      en: "Cancel Step 2"
-      ko: "Step 2 취소"
+      en: "Cancel Step 3"
+      ko: "Step 3 취소"
 
   apply_home_offset:
     title:
@@ -980,6 +1091,12 @@ dialogs:
     guide:
       en: "Follow the guide images and instructions to put each joint in the right direction, then try the reset again."
       ko: "안내 가이드라인(이미지 및 지침 사항)을 참고하여 각 관절을 올바른 방향으로 위치시킨 후 다시 리셋을 시도해 주세요."
+    check_failed:
+      en: "The robot posture could not be checked, so nothing was reset. Check the robot connection and try again.\n\nCause: {error}"
+      ko: "로봇 자세를 확인하지 못해 리셋하지 않았습니다. 로봇 연결을 확인한 뒤 다시 시도해 주세요.\n\n원인: {error}"
+    baseline_failed:
+      en: "The reset baseline file could not be saved, so nothing was reset.\n\nCause: {error}"
+      ko: "리셋 기준 파일을 저장하지 못해 리셋하지 않았습니다.\n\n원인: {error}"
 
   home_offset_reset_warn:
     title:

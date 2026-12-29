@@ -26,12 +26,12 @@ JOINT_SWEEP_DURATION_BY_MODE_S = {"wrist_yaw2": 12.0, "wrist_roll_v13": 12.0, "w
 #                  the marker's radial offset, compared with the same angle from the URDF.
 #   "orientation": the J5 axis mapped into the marker frame through the measured marker
 #                  orientation (the method up to 2026-09-22).
-# 2026-09-22: a stationary marker seen at different image positions (Step 2 head-only poses) kept
+# 2026-09-22: a stationary marker seen at different image positions (Step 3 head-only poses) kept
 # its position to 0.2 mm but its measured orientation drifted 0.2-0.36 deg with the image x
 # position (corr ~0.96). Fed into the orientation method in a synthetic sweep, 0.25 deg per 100 px
 # moved the right J6 estimate by 0.6 deg (the size of the bias seen on the robot); the position
 # method does not use the orientation. Its gauge is the bracket's lateral x (1 mm ~ 1 deg), which
-# is the same bracket model Step 2 uses, whereas the orientation method's gauge is the bracket yaw.
+# is the same bracket model Step 3 uses, whereas the orientation method's gauge is the bracket yaw.
 # Kept on "orientation": on the real 11:22 left-arm sweep, taken with J6 verified by eye, the
 # orientation method read -0.82 deg and the position method +1.17 deg -- they miss in opposite
 # directions, i.e. the bracket mounting (yaw vs lateral x, the J6 gauge) dominates either way.
@@ -162,7 +162,8 @@ class JointCalibrator(BaseCalibrator):
             if exposure is not None:
                 log_callback(f"[INFO] Camera exposure for these sweeps: {'auto' if exposure['auto'] else 'manual'}, "
                              f"setpoint {exposure['setpoint']:.0f} (x {exposure['setpoint_unit_us']:g} us), "
-                             f"last frame {exposure['last_frame_us']:.0f} us")
+                             + (f"last frame {exposure['last_frame_us']:.0f} us" if exposure['last_frame_us'] is not None
+                                else "last frame not reported (no frame metadata)"))
 
             max_readjust_retries = 2
             readjust_retry_count = 0
@@ -227,8 +228,10 @@ class JointCalibrator(BaseCalibrator):
                     )
 
                 restart_sequence = False
-                
+                iterations_used = 0
+
                 for i in range(1, max_iterations + 1):
+                    iterations_used = i
                     # Update self.joint_offsets with staged_offset for proper FK offset subtraction in this iteration
                     jcfg = self.JOINT_CONFIGS.get(mode, {})
                     offset_key = jcfg.get("offset_key")
@@ -501,7 +504,8 @@ class JointCalibrator(BaseCalibrator):
             # Final range safety: clamp to configured offset_range
             jcfg = self.JOINT_CONFIGS.get(mode, {})
             off_min, off_max = jcfg.get('offset_range', (-10.0, 10.0))
-            if staged_offset < off_min or staged_offset > off_max:
+            clamped = not off_min <= staged_offset <= off_max
+            if clamped:
                 if log_callback:
                     log_callback(f"  [SAFETY WARNING] Recommended final offset {staged_offset:.4f}° exceeds safe bounds [{off_min}°, {off_max}°]. Clamping.")
                 staged_offset = float(np.clip(staged_offset, off_min, off_max))
@@ -517,6 +521,10 @@ class JointCalibrator(BaseCalibrator):
                 'optimal_offset': staged_offset,
                 'converged': converged,
                 'convergence_basis': convergence_basis,
+                # Shown in the wizard's run line (sequences/run_warnings.py).
+                'iterations': iterations_used,
+                'max_iterations': max_iterations,
+                'clamped': clamped,
                 'perp_dist_before': final_res.get('perp_dist_before', float('nan')) if final_res else float('nan'),
                 'perp_dist_after': final_res.get('perp_dist_after', float('nan')) if final_res else float('nan'),
                 'axial_offset_mm': final_res.get('axial_offset_mm', float('nan')) if final_res else float('nan'),
